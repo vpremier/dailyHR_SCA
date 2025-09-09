@@ -16,6 +16,13 @@ from affine import Affine
 import rioxarray as rxr
 from datetime import datetime
 import pickle
+import json
+
+
+def load_config(config_path):
+    with open(config_path, 'r') as f:
+        config = json.load(f)
+    return config
 
 
 def open_image(image_path):
