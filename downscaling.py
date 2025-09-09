@@ -1,0 +1,265 @@
+# -*- coding: utf-8 -*-
+"""
+Created on Mon Sep 28 16:21:04 2020
+
+@author: WPremier
+"""
+
+
+import os
+from osgeo import gdal
+import numpy as np
+from copy import deepcopy
+from loading import scf2binary
+from joblib import Parallel, delayed
+import gc
+from tqdm import tqdm
+from tqdm_joblib import tqdm_joblib
+
+from utils import *
+from loading import *
+
+
+
+def cp_scf(stack_HR, stack_HR_scf, scf_1, scf_2, pixel_ratio = 20):
+    """
+    This function calculates the coinditional probability conditioned by
+    the fractional snow cover. It is calculated pixelwise (high resolution map) 
+    as the number of occurrence of a pixel classified as snow given a specific 
+    SCF range (aggregated map) over the total occurrences of that specific SCF 
+    range.
+    
+    Parameters
+    ----------
+    stack_HR : np.array 
+        3D stack with all the high resolution snow cover maps
+    stack_HR_scf : np.array 
+        3D stack with all the aggregated SCF maps
+    scf_1 : int
+        lower limit of the considered SCF range. Values greater than scf_1 are
+        considered, except >= if scf_1 = 0
+    scf_2 : int
+        upper limit of the considered SCF range. Values less or equal than scf_2
+        are considered
+    pixel_ratio : int or tuple, optional
+         If an int, it's the number of pixels to be aggregated to obtain the new 
+         resolution (e.g., 20x20). If a tuple, it specifies the number of rows 
+         and columns for aggregation (nrows, ncols)
+        
+    Returns
+    -------
+    scf_var : np.array
+        array with the SCF variability
+    occurence: np.array
+        array with the number of occurences of the selected SCF range
+    
+    """
+        
+        
+    ncols = np.shape(stack_HR_scf)[1]
+    nrows = np.shape(stack_HR_scf)[0]
+    
+    cp = np.ones(shape=(np.shape(stack_HR)[0], 
+                        np.shape(stack_HR)[1])) * 255
+    occurence = np.ones(shape=(nrows, ncols)) * 255
+    
+    
+    if isinstance(pixel_ratio, int):
+        # number of columns and rows of the output aggregated array
+        pixel_ratio_x = pixel_ratio
+        pixel_ratio_y = pixel_ratio
+    elif isinstance(pixel_ratio, tuple):
+        pixel_ratio_y = pixel_ratio[0]
+        pixel_ratio_x = pixel_ratio[1]
+        
+        
+    # iterate over rows
+    y_j = 0
+    x_i = 0
+    for j in range(0, nrows):                                    
+        # reset column counter
+        x_i = 0             
+        # iterate over columns
+        for i in range(0, ncols):
+            if scf_1 == 0:
+                condition = np.logical_and(stack_HR_scf[j, i,:] >= scf_1, 
+                               stack_HR_scf[j, i,:] <= scf_2)
+            else:
+                condition = np.logical_and(stack_HR_scf[j, i,:] > scf_1, 
+                               stack_HR_scf[j, i,:] <= scf_2)
+            
+            condition = condition.squeeze()
+             
+            cp[y_j:y_j+pixel_ratio_y, x_i:x_i+pixel_ratio_x] = \
+                        (np.sum(stack_HR[y_j:y_j+pixel_ratio_y,
+                                         x_i:x_i+pixel_ratio_x,condition] == 100,
+                                                    2)/sum(condition))
+            
+            occurence[j,i] = sum(condition)
+            
+            # advance column counter by number of high resolution pixels
+            # contained in one low resoution pixels
+            x_i += pixel_ratio_x
+        
+        # advance row counter by number of high resolution pixels
+        # contained in one low resoution pixels
+        y_j += pixel_ratio_y
+            
+    return cp, occurence
+
+
+
+  
+
+
+def get_cp_scf(df, mask, info, indices, delta, epsilon, params_scf, snow_thres=0, 
+               codes=[205,210,255,254], outfld = None, save=False, N_proc=-1):
+    """
+    Calculates the conditional probabilities (CP) for a series of HR dates, 
+    along with the number of occurrences within specified SCF ranges.
+
+
+    Parameters
+    ----------
+    df : pd.DataFrame 
+        Dataframe containing file paths.
+    mask : xr.DataArray 
+        Mask for glaciers, water bodies, etc.
+    info : dict
+        Metadata dictionary containing info about projection/geotransform 
+        (see function open_image in utils)z
+    delta : int
+        Interval step for defining SCF ranges (e.g., delta=20 creates ranges like 0–20, 20–40, etc.).
+    epsilon : int
+        Tolerance value added to SCF range boundaries for flexibility (e.g., for delta=20, epsilon=10 
+        adjusts 0–20 to -10–30 but clipped within 0–100).
+    params_scf : dict
+        Dictionary with parameters for SCF computation, must include:
+    snow_thres : float, optional (default=0)
+        Threshold to distinguish between snow-covered and non-snow-covered pixels.
+    codes : list of int, optional (default=[205, 210, 255, 254])
+        Invalid values to be excluded
+    outfld : str, optional
+        Directory path to save the output GeoTIFF files if `save` is True.
+    save : bool, optional (default=False)
+        If True, saves the SCF variability (CP) and occurrence maps as GeoTIFF files.
+    N_proc : int, optional (default=-1)
+        Number of parallel processes for computation. 
+    shape : list or geometry-like object, optional
+        Geometry used to limit the area of computation. If provided, only pixels inside the shape are considered.
+
+    Returns
+    -------
+    dic_CP_scf : dict
+        Dictionary with keys as SCF range strings (e.g., '0_20') and values as 2D arrays representing 
+        the conditional probability (CP) maps for the corresponding SCF ranges.
+
+    dic_occur : dict
+        Dictionary with keys as SCF range strings and values as 2D arrays representing the number 
+        of occurrences of SCF values within the specified ranges.
+
+    scf_range_dic : dict
+        Dictionary mapping SCF range keys to their actual (lower_limit, upper_limit) pairs.
+
+    """
+    
+    # get the indices of valid pixels
+    i0, iend, j0, jend = indices
+    info_new = get_new_info(mask, info, indices)
+    
+    # load the dataset
+    with tqdm_joblib(tqdm(desc="Processing dates", total=len(df))):
+        results = Parallel(n_jobs=N_proc)(
+            delayed(load_date)(
+                df, i, mask, indices, codes=codes, resType='HR', binary=True, 
+                snow_thres=snow_thres, aggregate=True, params_scf=params_scf
+            ) for i in range(len(df))
+        )
+    
+    stack_HR, stack_HR_scf = zip(*results)  # Unpack snowMap and scfMaps
+    stack_HR = np.stack(stack_HR, axis=0)
+    stack_HR_scf = np.stack(stack_HR_scf, axis=0)
+
+    # create the stack   
+    stack_HR = np.moveaxis(np.array(stack_HR),0,-1)
+    stack_HR_scf = np.moveaxis(np.array(stack_HR_scf),0,-1)
+        
+  
+    # get a dictionary with the SCF ranges for which you want to compute
+    # the conditional probability
+    
+    # Generate SCF range intervals
+    SCF_1 = np.arange(0, 100, delta)
+    SCF_2 = np.clip(SCF_1 + delta, 0, 100)
+    
+    # Adjust for epsilon tolerance
+    SCF_1_eps = np.clip(SCF_1 - epsilon, 0, 100).astype(int)
+    SCF_2_eps = np.clip(SCF_2 + epsilon, 0, 100).astype(int)
+ 
+    # Dictionary to store SCF range mappings
+    scf_range_dic = {f"{scf1_eps}_{scf2_eps}": (scf1, scf2) 
+                     for scf1, scf2, scf1_eps, scf2_eps in zip(SCF_1, SCF_2, SCF_1_eps, SCF_2_eps)}
+
+
+
+    dic_CP_scf, dic_occur = {}, {}
+    # for all the SCF values contained in the lists, compute SCF variability
+    for SCF1, SCF2 in zip(SCF_1_eps,SCF_2_eps):
+        CP_scf, occurence = cp_scf(stack_HR, stack_HR_scf, SCF1, SCF2, 
+                                              pixel_ratio = params_scf['pixel_ratio'])
+        
+        dic_CP_scf[f"{SCF1}_{SCF2}"] = CP_scf
+        dic_occur[f"{SCF1}_{SCF2}"] = occurence
+        
+        if save and isinstance(params_scf['pixel_ratio'], int):
+            # save SCF variability
+            fileName_scfvar = outfld + os.sep + f"CP_scf_{SCF1}_{SCF2}.tif"
+            
+            out = gdal.GetDriverByName('GTiff').Create(fileName_scfvar,
+                                      iend-i0+1, jend-j0+1, 1,gdal.GDT_Float32)    
+        
+        
+            outband = out.GetRasterBand(1)     
+            
+            # Set the geographic information
+            out.SetGeoTransform(info_new['geotransform'])
+            out.SetProjection(info_new['projection'])
+            
+            # Write the band to the image
+            outband.WriteArray(CP_scf)
+            outband.FlushCache()
+            out = None
+            outband = None
+           
+            #save number of occurences
+            fileName_occ = outfld + os.sep + f"occur_scf_{SCF1}_{SCF2}.tif"
+            
+            out = gdal.GetDriverByName('GTiff').Create(fileName_occ,
+                                      int((iend-i0+1)/params_scf['pixel_ratio']),
+                                      int((jend-j0+1)/params_scf['pixel_ratio']),
+                                      1, gdal.GDT_Float32)    
+        
+        
+            outband = out.GetRasterBand(1)
+        
+            res = int(info_new['geotransform'][1]*params_scf['pixel_ratio'])
+            geoTransform_new = (info_new['geotransform'][0], res, 0, 
+                                info_new['geotransform'][3], 0, -res)
+
+            # Set the geographic information
+            out.SetGeoTransform(geoTransform_new)
+            out.SetProjection(info_new['projection'])
+            
+            # Write the band to the image
+            outband.WriteArray(occurence)
+            outband.FlushCache()
+            out = None
+            outband = None
+    
+    del stack_HR
+    del stack_HR_scf
+    gc.collect()
+    
+    return dic_CP_scf, dic_occur, scf_range_dic
+ 
+    
