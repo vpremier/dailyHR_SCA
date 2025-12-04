@@ -284,9 +284,7 @@ def train_gam(csv_path, pickle_path, features, terms, stack_HR_complete, df_HR_c
                       s(2,lam =data_spline['terms'][2]['lam'])+\
                       s(3, lam =data_spline['terms'][3]['lam'])+\
                       s(4,lam =data_spline['terms'][4]['lam'])+\
-                      s(5,lam =data_spline['terms'][5]['lam'])+\
-                       s(6,lam =data_spline['terms'][6]['lam']) +\
-                       l(7, lam =data_spline['terms'][7]['lam'])).fit(X_train,y_train)
+                      s(5,lam =data_spline['terms'][5]['lam'])).fit(X_train,y_train)
                       
  
     # plotting
@@ -370,7 +368,8 @@ def run_gam(csv_path, pickle_path, features, terms, df, df_HR_complete,
     # and after the analysed period
     begin = df.index[0].date()-pd.Timedelta(days=150)
     end = df.index[-1].date()+pd.Timedelta(days=150)
-    df_tmp = df_HR_complete[begin:end]
+    # df_tmp = df_HR_complete[begin:end]
+    df_tmp = df_HR_complete.loc[(df_HR_complete.index >= begin) & (df_HR_complete.index <= end)]
     
     i_begin = df_HR_complete.index.get_loc(df_tmp.index[0])
     i_end = df_HR_complete.index.get_loc(df_tmp.index[-1])

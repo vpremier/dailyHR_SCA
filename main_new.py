@@ -113,6 +113,11 @@ def run_daily_sca(config_path):
     # final pickle
     final_ts = outfld + os.sep + catchment + '_' + hy_xxxx + '.' + outformat
     
+
+
+    if os.path.exists(final_ts):
+        print(f"{final_ts} was already created")
+        return
     
     # Insert here the dates you want to exclude if used as validation dates
     validation_dates = []
@@ -128,7 +133,7 @@ def run_daily_sca(config_path):
     delta = 10
     epsilon = 10
     nv_thres = 40 #number of max HR pixels that can be classified as no valid to get a valid scf
-    rule0100 = True
+    rule0100 = False
 
     #scf theshold to consider for a HR pixel when it is converted to binary
     snow_thres = 15
@@ -145,10 +150,12 @@ def run_daily_sca(config_path):
     gf_thres = {'scf_thres':5, 'sim_thres':5, 'occur_thres':10, 'cloud_thres':0.1}
 
     #parameters for the GAM
-    nsamples = 1000
+    nsamples = 10
     nclusters = 5
-    features = ['SCA','elevation', 'slope','N_S_aspect','E_W_aspect','ndsi_before','ndsi_after','CP']
-    terms = l(0)+s(1)+ s(2) + s(3)+s(4) + s(5) + s(6) + l(7)   
+    # features = ['SCA','elevation', 'slope','N_S_aspect','E_W_aspect','ndsi_before','ndsi_after','CP']
+    # terms = l(0)+s(1)+ s(2) + s(3)+s(4) + s(5) + s(6) + l(7)   
+    features = ['SCA','elevation', 'slope','N_S_aspect','E_W_aspect','CP']
+    terms = l(0)+s(1)+ s(2) + s(3)+s(4) + s(5)
     lam_par = {'lam_min':1e-2, 'lam_max': 1e4, 'n':100}
     OW = False
     
@@ -175,14 +182,22 @@ def run_daily_sca(config_path):
                                               date_end,validation_dates, 
                                               exclude_LR=exclude_LR)
     
-    
-    # convert index from datetime.date → pandas.DatetimeIndex
-    df_HR_complete.index = pd.to_datetime(df_HR_complete.index)
-    
-    # now slicing with strings works
-    df_HR_complete = df_HR_complete.loc["2015-04-01":"2023-03-31"]
 
-    mask, glacier, water, mask_LR, info = load_mask(dem_path, pixel_ratio=pixel_ratio)
+
+    max_len = 800
+    if len(df_HR_complete) > max_len:
+        df_HR_complete = df_HR_complete.sample(n=max_len, random_state=42)
+
+    
+    # df_HR_complete['HR_fileName2'] = 'M' 
+    # df_HR_complete['HR_fileName3'] = 'M' 
+    # df_HR_complete['HR_fileName4'] = 'M' 
+
+
+    mask, glacier, water, mask_LR, info = load_mask(dem_path, pixel_ratio=pixel_ratio,
+                                                    dem_suffix='LC08_DEM', 
+                                                    water_suffix='LC08_Water_Mask', 
+                                                    glacier_suffix='glacier_mask')
     
     indices_HR = get_mask_indices(mask, info, subbasin, resType='HR', pixel_ratio=pixel_ratio)
     indices_LR = get_mask_indices(mask, info, subbasin, resType='LR', pixel_ratio=pixel_ratio)
@@ -313,31 +328,80 @@ def run_daily_sca(config_path):
                 dtype = 'int32', complevel = 9)
     
     
-       
+    
+    
+    
     # save figure 
-    plt.rcParams.update({'font.size':16})
-    f = plt.figure(figsize=(20,10))
-    ax1 = f.add_subplot(211) 
-    ax1.set_title('SCA HR initial and final')
-    df['SCA final'].plot(label='final SCA')
-    df['sca_HR'][df['valid HR']!=0].plot(style='o', markersize=3)
-    plt.errorbar(df.index[df['valid HR']!=0],df.sca_HR[df['valid HR']!=0], 
-                 yerr=[np.zeros(len(df.cloud_perc_HR[df['valid HR']!=0])), df.cloud_perc_HR[df['valid HR']!=0]],
-                 linestyle='None', color='y', label= 'Cloud')
-    ax1.set_xticks([],minor=True)
-    plt.ylabel('SCA [%]')
+    plt.rcParams.update({'font.size': 16})
+
+    f = plt.figure(figsize=(20, 10))
     
+    # ================== Upper plot: HR ==================
+    ax1 = f.add_subplot(211)
+    ax1.set_title('Reconstructed SCA and original HR acquisitions')
+    
+    # Reconstructed SCA (common line)
+    ax1.plot(df.index, df['SCA final'], color='black', linewidth=4, 
+             label='Reconstructed SCA')
+    
+    # Cloud uncertainty as error bars (yellow)
+    mask_hr = df['cloud_perc_HR'] != 100  
+
+    ax1.errorbar(
+        df.index[mask_hr],
+        df['sca_HR'][mask_hr],
+        yerr=[np.zeros(mask_hr.sum()), df['cloud_perc_HR'][mask_hr]],
+        fmt='none',
+        ecolor='gold',
+        elinewidth=2,
+        capsize=2,
+        label='Cloud cover',
+        alpha=0.5
+    )
+    
+    # HR points (e.g., Landsat / high resolution)
+    ax1.plot(df.index[mask_hr], df['sca_HR'][mask_hr], 'o', 
+             color='cyan', markersize=4, label='HR SCA')
+    
+    
+    ax1.set_ylim([-5,105])
+    ax1.set_ylabel('SCA [%]')
+    ax1.set_xticks([])
+    ax1.legend(loc='upper right')
+    ax1.grid(True, alpha=0.3)
+    
+    # ================== Lower plot: LR ==================
     ax2 = f.add_subplot(212, sharex=ax1)
-    ax2.set_title('SCA LR initial and final ')
-    ax2.plot(df.index,df['SCA final'],label='final SCA')
-    ax2.plot(df.index,df['sca_LR'],'o', markersize=3, label='SCA$_{LR}$')
-    plt.errorbar(df.index[df['cloud_perc_LR']!=100],df['sca_LR'][df['cloud_perc_LR']!=100], 
-                 yerr=[np.zeros(len(df['cloud_perc_LR'][df['cloud_perc_LR']!=100])), 
-                       df['cloud_perc_LR'][df['cloud_perc_LR']!=100]],
-                 linestyle='None', color='y', label= 'Cloud')
-    plt.ylabel('SCA [%]')
-    ax1.set_xticks([],minor=True)
+    ax2.set_title('Reconstructed SCA and original LR acquisitions')
     
+    # Reconstructed SCA (same as above)
+    ax2.plot(df.index, df['SCA final'], color='black', linewidth=4, 
+             label='Reconstructed SCA')
+    
+    # Cloud uncertainty (yellow again)
+    mask_lr = df['cloud_perc_LR'] != 100
+
+    ax2.errorbar(
+        df.index[mask_lr],
+        df['sca_LR'][mask_lr],
+        yerr=[np.zeros(mask_lr.sum()), df['cloud_perc_LR'][mask_lr]],
+        fmt='none',
+        ecolor='gold',
+        elinewidth=2,
+        capsize=3,
+        label='Cloud cover',
+        alpha = 0.5
+    )
+        
+    # LR points (e.g., MODIS / low resolution)
+    ax2.plot(df.index[mask_lr], df['sca_LR'][mask_lr], 'o', color='tab:red', 
+             markersize=4, label='LR SCA')
+    
+    ax2.set_ylim([-5,105])
+    ax2.set_ylabel('SCA [%]')
+    ax2.legend(loc='upper right')
+    ax2.grid(True, alpha=0.3)
+
     
     # Set the locator
     locator = mdates.MonthLocator()  # every month
@@ -350,39 +414,11 @@ def run_daily_sca(config_path):
     X.set_major_formatter(fmt)
     
     f.savefig(outfld + os.sep + 'SCA_initial_final_' + hy_xxxx + '.png')
-    
-    
-    plt.rcParams.update({'font.size':16})
-    f = plt.figure(figsize=(20,10))
-    ax1 = f.add_subplot(211) 
-    ax1.set_title('SCA HR after second historical block and final')
-    df['SCA final'].plot(label='final SCA')
-    df['SCA hist 2'][df['valid HR hist 2']!=0].plot(style='o', markersize=3)
-    plt.errorbar(df.index[df['valid HR hist 2']!=0],df['SCA hist 2'][df['valid HR hist 2']!=0], 
-                 yerr=[np.zeros(len(df['Cloud hist 2'][df['valid HR hist 2']!=0])), 
-                       df['Cloud hist 2'][df['valid HR hist 2']!=0]],
-                 linestyle='None', color='y', label= 'Cloud')
-    ax1.set_xticks([],minor=True)
-    plt.ylabel('SCA [%]')
-    
-    ax2.set_title('SCA LR after second historical block and final ')
-    ax2 = f.add_subplot(212, sharex=ax1)
-    ax2.plot(df.index,df['SCA final'],label='final SCA')
-    ax2.plot(df.index,df['SCA LR hist 2'],'o', markersize=3, label='SCA$_{LR}$')
-    plt.errorbar(df.index[df['Cloud LR hist 2']!=100],df['SCA LR hist 2'][df['Cloud LR hist 2']!=100], 
-                 yerr=[np.zeros(len(df['Cloud LR hist 2'][df['Cloud LR hist 2']!=100])), 
-                       df['Cloud LR hist 2'][df['Cloud LR hist 2']!=100]],
-                 linestyle='None', color='y', label= 'Cloud')
-    plt.ylabel('SCA [%]')
-    ax1.set_xticks([],minor=True)
-    
-    X = plt.gca().xaxis
-    X.set_major_locator(locator)
-    # Specify formatter
-    X.set_major_formatter(fmt)
-    
-    f.savefig(outfld + os.sep + 'SCA_intermediate_final_' + hy_xxxx + '.png')
+    f.savefig(outfld + os.sep + 'SCA_initial_final_' + hy_xxxx + '.svg')
 
+    
+    
+    return
 
 
 if __name__ == "__main__":    

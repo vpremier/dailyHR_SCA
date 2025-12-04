@@ -318,17 +318,18 @@ def load_ND_stack(df, stack, indices, index_flag, folder_list=None, N_proc = -1,
                     img_path_2 = glob.glob(fileName_repr + os.sep + id_file + '*/*' + band_2['S2'] + '*.tif')[0]
                     
                 elif sensor.startswith('LC09'):
-                    id_file = ('_').join(os.path.basename(fileName_cla).split('_')[:6])
+                    id_file = ('_').join(os.path.basename(fileName_cla).split('_')[:4])
                     img_path_1 = glob.glob(fileName_repr + os.sep + id_file + '*/*' + band_1['L9'] + '*.tif')[0]
                     img_path_2 = glob.glob(fileName_repr + os.sep + id_file + '*/*' + band_2['L9'] + '*.tif')[0]
                         
                 elif sensor.startswith('LC08'):
-                    id_file = ('_').join(os.path.basename(fileName_cla).split('_')[:6])
+                    # id_file = ('_').join(os.path.basename(fileName_cla).split('_')[:6])
+                    id_file = ('_').join(os.path.basename(fileName_cla).split('_')[:4])
                     img_path_1 = glob.glob(fileName_repr + os.sep + id_file + '*/*' + band_1['L8'] + '*.tif')[0]
                     img_path_2 = glob.glob(fileName_repr + os.sep + id_file + '*/*' + band_2['L8'] + '*.tif')[0]
                 
                 elif sensor.startswith('LE07'):
-                    id_file = ('_').join(os.path.basename(fileName_cla).split('_')[:6])
+                    id_file = ('_').join(os.path.basename(fileName_cla).split('_')[:4])
                     img_path_1 = glob.glob(fileName_repr + os.sep + id_file + '*/*' + band_1['L7'] + '*.tif')[0]
                     img_path_2 = glob.glob(fileName_repr + os.sep + id_file + '*/*' + band_2['L7'] + '*.tif')[0]
                  

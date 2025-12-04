@@ -521,7 +521,6 @@ def save_nc(outname, array, info, df, varname, unit, scale=1, dtype = 'int32',
     da.rio.write_coordinate_system("epsg:" + srs.GetAttrValue('AUTHORITY',1))
     
     encode = {varname: {'zlib': True, 'complevel':complevel, 
-                        'scale_factor': scale,
                         'dtype': dtype}} 
     
     da.to_netcdf(outname, encoding=encode)
