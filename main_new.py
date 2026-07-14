@@ -48,8 +48,8 @@ def run_daily_sca(config_path):
             date_start = f"20{hy_xxxx[2:4]}-04-01"
             date_end = f"20{hy_xxxx[4:6]}-03-31"
         elif emisphere == 'North':
-            date_start = f"20{hy_xxxx[2:4]}-10-01"
-            date_end = f"20{hy_xxxx[4:6]}-09-30"
+            date_start = f"20{hy_xxxx[2:4]}-09-01" # MODIFICATO!
+            date_end = f"20{hy_xxxx[4:6]}-05-31"
 
     elif "date_start" in config and "date_end" in config:
         hy_xxxx = None  # not used in this case
@@ -74,8 +74,9 @@ def run_daily_sca(config_path):
     lists = {}
     
     for key, folder in HR_directories.items():
-        dirs[key] = folder
-        lists[key] = glob.glob(folder + os.sep + HR_pattern)
+        if folder:
+            dirs[key] = folder
+            lists[key] = glob.glob(folder + os.sep + HR_pattern)
     
     # combined list across all sensors
     HR_list = list(lists.values())
@@ -195,9 +196,10 @@ def run_daily_sca(config_path):
 
 
     mask, glacier, water, mask_LR, info = load_mask(dem_path, pixel_ratio=pixel_ratio,
-                                                    dem_suffix='LC08_DEM', 
-                                                    water_suffix='LC08_Water_Mask', 
-                                                    glacier_suffix='glacier_mask')
+                                                    dem_suffix='DEM', 
+                                                    water_suffix='Water_Mask', 
+                                                    glacier_suffix='glacier_mask',
+                                                    include_glacier=False)
     
     indices_HR = get_mask_indices(mask, info, subbasin, resType='HR', pixel_ratio=pixel_ratio)
     indices_LR = get_mask_indices(mask, info, subbasin, resType='LR', pixel_ratio=pixel_ratio)
@@ -316,7 +318,7 @@ def run_daily_sca(config_path):
     stack_HR[water[j0:jend+1,i0:iend+1]==1] = 210
     
     # apply glacier mask
-    stack_HR[glacier[j0:jend+1,i0:iend+1]==1] = 215
+    # stack_HR[glacier[j0:jend+1,i0:iend+1]==1] = 215
     
     # save intermediate pickle
     if outformat=='pickle':
@@ -427,7 +429,7 @@ if __name__ == "__main__":
         print("Usage: python main.py path_to_config.json")
     else:
         # config_path = sys.argv[1]
-        config_path = r'/home/vpremier/Documents/git/dailyHR_SCA/config.json'
+        config_path = r'/home/vpremier/Documents/git/dailyHR_SCA/config_careser.json'
         start_time = time.time()
     
         run_daily_sca(config_path)

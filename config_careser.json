@@ -1,0 +1,19 @@
+{
+  "catchment": "Careser",
+  "hy_xxxx": "hy2526",
+  "emisphere": "North",
+  "HR_directories": {
+    "Sentinel2": "/mnt/CEPH_PROJECTS/PROSNOW/Careser/Sentinel2",
+    "Landsat8": null,
+    "Landsat9": null
+  },
+  "HR_pattern": "*/SCF/*_SnowFLAKES.tif",
+  "LR_directory": "/mnt/CEPH_PROJECTS/PROSNOW/Careser/MOD10A1",
+  "outfld": "/mnt/CEPH_PROJECTS/PROSNOW/Careser/daily_MOD10A1",
+  "DEM_path": "/mnt/CEPH_PROJECTS/PROSNOW/Careser/Sentinel2/01_TEST_auxiliary_folder/DEM.tif",
+  "pixel_ratio": 25,
+  "outformat": "nc",
+  "exclude_LR": false,
+  "gapfilling_flag": true,
+  "downscaling_flag": true
+}
