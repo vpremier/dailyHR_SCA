@@ -574,4 +574,4 @@ dependencies:
       - whitebox==2.3.6
       - whiteboxgui==2.3.0
       - xarray==2025.4.0
-prefix: /home/vpremier/anaconda3
+prefix: /home/kscheidt/anaconda3

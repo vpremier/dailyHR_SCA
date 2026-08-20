@@ -4,15 +4,17 @@
 set -e
 
 # Activate conda environment
-echo "Activating conda environment 'daily_sca'..."
+#echo "Activating conda environment 'daily_sca'..."
+echo "Activating conda environment 'download_stac'..."
 source $(conda info --base)/etc/profile.d/conda.sh
-conda activate daily_sca
+#conda activate daily_sca
+conda activate download_stac
 
 # Path to your Python script and config
 SCRIPT_PATH="./main_new.py"
-CONFIG_PATH="./config.json"
+CONFIG_PATH="./config_rofental.json"
 
-for year in 2223 1314 1415 1516 1617 1718 1819 1920 2021 2122 ; do
+for year in 1516 1617 1718 1819 1920 2021 2122 2223 2324 2425 2526; do
   new_val="hy${year}"
   for catch in Area06; do
     jq --arg v "$new_val" --arg c "$catch" '

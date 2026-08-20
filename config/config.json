@@ -1,6 +1,6 @@
 {
   "catchment": "Area06",
-  "hy_xxxx": "hy2122",
+  "hy_xxxx": "hy1516",
   "emisphere": "South",
   "HR_directories": {
     "Sentinel2": "/mnt/CEPH_PROJECTS/SNOWCOP/Paloma/Area06/Sentinel2",

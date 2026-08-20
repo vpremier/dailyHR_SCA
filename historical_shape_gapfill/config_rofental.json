@@ -1,0 +1,23 @@
+{
+  "input_netcdf": "/mnt/CEPH_PROJECTS/FRAM3S/Kathi/daily_SCA_downscaling/Rofental/daily_MOD10A1/Rofental_hy2021.nc",
+  "output_netcdf": "historical_shape_gapfill/output/Rofental_hy2021_historical_shape.nc",
+  "sentinel2_directory": "/mnt/CEPH_PROJECTS/FRAM3S/Kathi/daily_SCA_downscaling/Rofental/Sentinel2",
+  "sca_variable": "SCA",
+  "method_variable": "reconstruction_method",
+  "pixel_ratio": 10,
+  "sentinel_snow_threshold": 15,
+  "max_zero_fraction": 0.98,
+  "minimum_visible_fraction": 0.05,
+  "minimum_obscured_fraction": 0.02,
+  "pattern_top_k": 30,
+  "doy_scale_days": 35,
+  "sca_scale_percent": 12,
+  "anchor_mismatch_scale": 0.12,
+  "minimum_anchor_overlap": 100,
+  "historical_weight": 1.0,
+  "support_scale": 8.0,
+  "inertia_log_odds": 0.25,
+  "min_swap_score_gain": 0.2,
+  "max_changed_fraction_per_cell": 0.2,
+  "overwrite": false
+}

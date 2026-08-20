@@ -1,0 +1,34 @@
+{
+  "sentinel2_directory": "/mnt/CEPH_PROJECTS/FRAM3S/Kathi/daily_SCA_downscaling/Rofental/Sentinel2",
+  "model_output": "/mnt/CEPH_PROJECTS/FRAM3S/Kathi/DA_outputs/rofental/2020-2024/oA_rofental_2020-2024.nc",
+  "dem_path": "/mnt/CEPH_PROJECTS/FRAM3S/Kathi/rofental_dem/dem_rofental_50.asc",
+  "water_mask_path": "/mnt/CEPH_PROJECTS/FRAM3S/Kathi/daily_SCA_downscaling/Rofental/Sentinel2/01_TEST_auxiliary_folder/Water_Mask.tif",
+  "glacier_mask_path": "/mnt/CEPH_PROJECTS/FRAM3S/Kathi/daily_SCA_downscaling/Rofental/Sentinel2/01_TEST_auxiliary_folder/glacier_mask.tif",
+  "output_path": "output/Rofental_event_driven_SCA_2020-2024.nc",
+  "snow_depth_variable": "ens_mean_snowdepth_daily",
+  "temperature_variable": "ens_mean_temp_daily",
+  "station_x": null,
+  "station_y": null,
+  "automatic_station_target_elevation_m": 2500,
+  "min_snow_depth_increase_m": 0.02,
+  "max_event_temperature_c": 2.0,
+  "snow_phase_temperature_c": 0.0,
+  "snow_fraction_threshold": 15,
+  "max_cloud_fraction": 0.20,
+  "sca_decrease_tolerance_percent": 1.0,
+  "lapse_rates_k_m": [
+    -0.0026,
+    -0.0035,
+    -0.0047,
+    -0.0053,
+    -0.0052,
+    -0.0053,
+    -0.0049,
+    -0.0047,
+    -0.0042,
+    -0.0033,
+    -0.0035,
+    -0.0031
+  ]
+}
+

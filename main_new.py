@@ -27,18 +27,22 @@ from loading import *
 from downscaling import *
 from historical_block import run_hist_block
 from gam import run_gam
-from sca_probability_comparison import (
-    compare_hr_to_sca_probabilities,
-    compare_scf_to_sca_probabilities,
+from event_driven_sca.forcing import load_event_snowlines
+from event_driven_sca.algorithm import retime_binary_snow_accumulation
+from reconstruction_provenance import EVENT_DRIVEN_SNOWLINE_ADJUSTMENT
+from historical_scf_bounds import (
+    aggregate_hr_stack_to_scf,
+    constrain_scf_with_historical_bounds,
 )
 
 
 def run_daily_sca(config_path):
-    
+
     #%%------------------------ Setup: load the config------------------------
     
     
     config = load_config(config_path)
+    event_config = config.get("event_driven_interpolation", {})
 
     # catchment name
     catchment = config['catchment']
@@ -71,29 +75,56 @@ def run_daily_sca(config_path):
     HR_directories = config.get("HR_directories", {})
     
     
-    # pattern can be fixed or configurable
-    HR_pattern = config["HR_pattern"]
+    # A global pattern remains supported for old configurations. Individual
+    # sensors may override it with {"directory": ..., "pattern": ...}.
+    HR_pattern = config.get("HR_pattern", "*/SCF/*_SnowFLAKES.tif")
     
     # initialize result dicts
     dirs = {}
     lists = {}
     
-    for key, folder in HR_directories.items():
+    for key, source in HR_directories.items():
+        if isinstance(source, str):
+            folder = source
+            pattern = HR_pattern
+        elif isinstance(source, dict):
+            folder = source.get("directory")
+            pattern = source.get("pattern", HR_pattern)
+        elif source is None:
+            continue
+        else:
+            raise TypeError(
+                f"HR_directories.{key} must be a path, an object, or null"
+            )
+
         if folder:
             dirs[key] = folder
-            lists[key] = glob.glob(folder + os.sep + HR_pattern)
+            lists[key] = discover_files(folder, pattern)
+            print(f"Discovered {len(lists[key])} {key} HR files")
     
-    # combined list across all sensors
-    HR_list = list(lists.values())
+    if not any(lists.values()):
+        raise FileNotFoundError(
+            "No HR files matched the configured HR_directories and patterns"
+        )
+
+    # Keep sensor names so duplicate same-day acquisitions can be represented
+    # without losing their provenance in the input table.
+    HR_list = lists
     
-    # Path to the main directory with the MODIS data (scf maps)
-    # and corresponding file list
+    # Path and pattern for the low-resolution SCF product (e.g. MODIS or S3).
     LR_dir = config["LR_directory"]
-    LR_list = glob.glob(LR_dir + os.sep  + 'MOD10*.tif')
+    LR_pattern = config.get("LR_pattern", "MOD10*.tif")
+    LR_list = discover_files(LR_dir, LR_pattern)
+    if not LR_list:
+        raise FileNotFoundError(
+            f"No LR files matched {os.path.join(LR_dir, LR_pattern)}"
+        )
+    print(f"Discovered {len(LR_list)} LR files")
     
     
     #out folder 
     outfld = config["outfld"]
+    os.makedirs(outfld, exist_ok=True)
 
     # Path of the DEM
     dem_path = config["DEM_path"]
@@ -103,6 +134,17 @@ def run_daily_sca(config_path):
 
     # N row LR/N row HR for each pixel
     pixel_ratio = config['pixel_ratio']
+
+    # The numerical downscaling assumes nested, exactly aligned grids. Fail
+    # early with a useful message instead of producing shifted arrays.
+    for sensor, paths in lists.items():
+        if paths:
+            validate_raster_grid(
+                paths[0], dem_path, pixel_ratio=1, label=f"{sensor} HR raster"
+            )
+    validate_raster_grid(
+        LR_list[0], dem_path, pixel_ratio=pixel_ratio, label="LR raster"
+    )
     
     #output format: pickle or nc
     outformat = config['outformat']
@@ -160,8 +202,11 @@ def run_daily_sca(config_path):
     nclusters = 5
     # features = ['SCA','elevation', 'slope','N_S_aspect','E_W_aspect','ndsi_before','ndsi_after','CP']
     # terms = l(0)+s(1)+ s(2) + s(3)+s(4) + s(5) + s(6) + l(7)   
-    features = ['SCA','elevation', 'slope','N_S_aspect','E_W_aspect','CP']
-    terms = l(0)+s(1)+ s(2) + s(3)+s(4) + s(5)
+    features = [
+        'SCA', 'elevation', 'slope', 'N_S_aspect', 'E_W_aspect',
+        'CP', 'CP_sca', 'label_before', 'label_after'
+    ]
+    terms = l(0)+s(1)+s(2)+s(3)+s(4)+s(5)+s(6)+l(7)+l(8)
     lam_par = {'lam_min':1e-2, 'lam_max': 1e4, 'n':100}
     OW = False
     
@@ -192,7 +237,9 @@ def run_daily_sca(config_path):
 
     max_len = 800
     if len(df_HR_complete) > max_len:
-        df_HR_complete = df_HR_complete.sample(n=max_len, random_state=42)
+        df_HR_complete = (
+            df_HR_complete.sample(n=max_len, random_state=42).sort_index()
+        )
 
     
     # df_HR_complete['HR_fileName2'] = 'M' 
@@ -213,6 +260,9 @@ def run_daily_sca(config_path):
     # load the 3D HR stack for the period to be reconstructed
     stack_HR, df = load_3Dstack(df, mask, indices_HR, resType='HR', codes=CODES, binary=True, 
                                 snow_thres=snow_thres, compute_stats=True)
+    observed_HR_mask = np.logical_and(stack_HR >= 0, stack_HR <= 100)
+    reconstruction_method = np.zeros(stack_HR.shape, dtype=np.uint8)
+    reconstruction_method[observed_HR_mask] = 1
     
     # load the 3D stack: A 3D stack is created for all the HR images. This is
     # necessary to perform the historical analyses
@@ -223,6 +273,42 @@ def run_daily_sca(config_path):
     # load the 3D LR stack for the period to be reconstructed
     stack_SCF, df = load_3Dstack(df, mask_LR, indices_LR, resType='LR', codes=CODES, 
                                  cloud_thres=95, compute_stats=True)
+    observed_lr_mask = np.logical_and(stack_SCF >= 0, stack_SCF <= 100)
+    observed_scf_cloud_mask = ~observed_lr_mask
+
+    # Build the LR historical archive once from all available HR maps. For
+    # every target MODIS map, retain only analogous historical scenes and use
+    # their per-pixel extrema as physically observed SCF bounds.
+    historical_SCF = aggregate_hr_stack_to_scf(
+        stack_HR_complete,
+        pixel_ratio=pixel_ratio,
+        nv_thres=nv_thres,
+    )
+    i0_lr, iend_lr, j0_lr, jend_lr = indices_LR
+    analysis_mask_LR = np.asarray(
+        mask_LR[j0_lr:jend_lr + 1, i0_lr:iend_lr + 1],
+        dtype=bool,
+    )
+    stack_SCF, observed_bound_changes = constrain_scf_with_historical_bounds(
+        stack_SCF,
+        historical_SCF,
+        mask_lr=analysis_mask_LR,
+        cloud_mask=observed_scf_cloud_mask,
+        target_dates=df.index,
+        historical_dates=df_HR_complete.index,
+        sca_thres=gf_thres['scf_thres'],
+        sim_thres=gf_thres['sim_thres'],
+        occur_thres=gf_thres['occur_thres'],
+        cloud_thres=gf_thres['cloud_thres'],
+        inplace=True,
+        return_diagnostics=False,
+        return_change_count=True,
+    )
+    print(
+        "Historical SCF bounds adjusted "
+        f"{observed_bound_changes} observed LR pixel/time cells."
+    )
+    del observed_scf_cloud_mask
                                  
     
     # get the dictionary with SCF variability and the occurences
@@ -232,7 +318,10 @@ def run_daily_sca(config_path):
                                                       codes=[205,210,255,254], snow_thres=snow_thres, 
                                                       params_scf = params_scf, outfld = outfld, save=False, 
                                                       N_proc=-1)
-    
+
+
+    # Aggregate each historical HR scene to one catchment-wide SCA value.
+    # The resulting CP_sca maps retain the original HR spatial resolution.
     params_scf = {'pixel_ratio':(info['X_Y_raster_size'][1],info['X_Y_raster_size'][0]),
                   'nv_thres' : info['X_Y_raster_size'][0]*info['X_Y_raster_size'][1],
                   'scf_min':False,
@@ -241,14 +330,6 @@ def run_daily_sca(config_path):
                                                       codes=[205,210,255,254], snow_thres=snow_thres,
                                                       params_scf = params_scf, outfld = outfld, save=False,
                                                       N_proc=-1)
-
-
-    stack_SCF = compare_scf_to_sca_probabilities(stack_SCF,
-                                                 CP_sca_dic,
-                                                 sca_range_dic,
-                                                 cloud_code=205,
-                                                 )
-
 
     loading_time = dt.now()
     print(loading_time - begin_time)
@@ -261,13 +342,21 @@ def run_daily_sca(config_path):
     """
     print('Starting historical block n.1....')
     
-    stack_HR, stack_SCF, stack_SCF_min, stack_SCF_max, df = \
+    (stack_HR, stack_SCF, stack_SCF_min, stack_SCF_max, df,
+     provenance_hist1) = \
         run_hist_block(df, df_HR_complete, stack_HR, stack_SCF, stack_HR_complete, 
                        mask, indices_HR, indices_LR, scf_range_dic, CP_scf_dic, occur_dic, 
                        pixel_ratio=pixel_ratio, nv_thres=nv_thres, 
                        downscaling_flag=downscaling_flag, gapfilling_flag=gapfilling_flag, 
                        rule0100=rule0100, gf_thres=gf_thres,flag='hist 1', 
-                       codes=CODES, N_proc=N_proc)
+                       codes=CODES, N_proc=N_proc,
+                       observed_scf_mask=observed_lr_mask,
+                       return_provenance=True)
+
+    for source_code in (2, 5):
+        reconstruction_method[
+            (provenance_hist1 == source_code) & (reconstruction_method == 0)
+        ] = source_code
     
     before_interp_time = dt.now()
     print(before_interp_time - loading_time)
@@ -278,33 +367,60 @@ def run_daily_sca(config_path):
     -----------------------------Interpolation of SCF------------------------------
     """
     print('Starting SCF interpolation....')
-    
-    SCF_interp, SCF_min_interp, SCF_max_interp = interpolate_scf(stack_SCF, 
-                                                stack_SCF_min, stack_SCF_max, df)
-    
-    
-    SCF_interp = compare_scf_to_sca_probabilities(SCF_interp,
-                                                 CP_sca_dic,
-                                                 sca_range_dic,
-                                                 cloud_code=205,
-                                                 )
 
-    #%%
-    """
-    ----------Repeat the historical block  after the interpolation of SCF----------
-    """
-    
-    print('Starting historical block n.2....')
-    
-    
-    stack_HR, stack_SCF, stack_SCF_min, stack_SCF_max, df = \
-        run_hist_block(df, df_HR_complete, stack_HR, SCF_interp, stack_HR_complete, 
-                       mask, indices_HR, indices_LR, scf_range_dic, CP_scf_dic, occur_dic, 
-                       pixel_ratio=pixel_ratio, nv_thres=nv_thres, 
-                       downscaling_flag=downscaling_flag, gapfilling_flag=gapfilling_flag,
-                       rule0100=rule0100, gf_thres=gf_thres,flag='hist 2', 
-                       codes=CODES, N_proc=N_proc)
-    
+    if event_config.get("enabled", False):
+        event_config = event_config.copy()
+        event_config.setdefault("dem_path", dem_path)
+        event_snowlines, event_metadata = load_event_snowlines(event_config)
+        elevation = load_GMfeatures(
+            ["elevation"], dem_path, indices_HR
+        )["elevation"]
+        i0, iend, j0, jend = indices_HR
+        valid_event_pixels = ~mask[j0:jend + 1, i0:iend + 1]
+    scf_interpolation_cloud_mask = np.logical_or(
+        ~np.isfinite(stack_SCF),
+        np.logical_or(stack_SCF < 0, stack_SCF > 100),
+    )
+    (SCF_interp, SCF_min_interp, SCF_max_interp,
+     interpolation_mask) = interpolate_scf(
+        stack_SCF,
+        stack_SCF_min,
+        stack_SCF_max,
+        df,
+        return_interpolation_mask=True,
+    )
+    del SCF_min_interp, SCF_max_interp, stack_SCF_min, stack_SCF_max
+    SCF_interp, interpolated_bound_changes = constrain_scf_with_historical_bounds(
+        SCF_interp,
+        historical_SCF,
+        mask_lr=analysis_mask_LR,
+        cloud_mask=scf_interpolation_cloud_mask,
+        target_dates=df.index,
+        historical_dates=df_HR_complete.index,
+        sca_thres=gf_thres['scf_thres'],
+        sim_thres=gf_thres['sim_thres'],
+        occur_thres=gf_thres['occur_thres'],
+        cloud_thres=gf_thres['cloud_thres'],
+        inplace=True,
+        return_diagnostics=False,
+        return_change_count=True,
+    )
+    print(
+        "Historical SCF bounds adjusted "
+        f"{interpolated_bound_changes} interpolated LR pixel/time cells."
+    )
+    del (historical_SCF, scf_interpolation_cloud_mask, analysis_mask_LR,
+         observed_lr_mask, stack_SCF)
+    if event_config.get("enabled", False):
+        print(
+            "Event-driven transition preparation: "
+            f"{event_metadata['snowfall_events']} snowfall events; "
+            f"{interpolation_mask.sum()} coarse pixel/time cells were eligible "
+            "for temporal filling."
+        )
+
+    # The second historical reconstruction is intentionally omitted. The GAM
+    # receives the temporally interpolated and historically constrained SCF.
     after_interp_time = dt.now()
     print(after_interp_time - before_interp_time)
     
@@ -326,33 +442,81 @@ def run_daily_sca(config_path):
     print('Starting GAM....')
     
     stack_HR, stack_SCF, df = run_gam(gam_training_csv, gam_terms_pickle, features, terms, df, 
-                df_HR_complete, stack_SCF, stack_HR, stack_HR_complete, scf_range_dic, 
+                df_HR_complete, SCF_interp, stack_HR, stack_HR_complete, scf_range_dic, 
                 CP_scf_dic, mask, indices_HR, dem_path, nsamples = nsamples, 
                 pixel_ratio = pixel_ratio, nv_thres = nv_thres, codes = CODES,
                 nclusters=nclusters, lam_par=lam_par, cloud_thres_train = cloud_thres_train,
-                N_proc = 5, ow=OW)
+                N_proc = 5, ow=OW, CP_sca_dic=CP_sca_dic,
+                sca_range_dic=sca_range_dic)
+    del SCF_interp
+
+    valid_after_gam = np.logical_and(stack_HR >= 0, stack_HR <= 100)
+    reconstruction_method[
+        valid_after_gam & (reconstruction_method == 0)
+    ] = 4
+
+    if event_config.get("enabled", False):
+        stack_HR, event_changed_mask, event_diagnostics = \
+            retime_binary_snow_accumulation(
+                stack_HR,
+                interpolation_mask,
+                df.index,
+                event_snowlines,
+                elevation,
+                valid_event_pixels,
+                pixel_ratio,
+                observed_hr_mask=observed_HR_mask,
+            )
+        reconstruction_method[
+            event_changed_mask
+        ] = EVENT_DRIVEN_SNOWLINE_ADJUSTMENT
+
+        # The GAM statistics describe its baseline output. Recalculate them
+        # after retiming so the CSV and low-resolution stack match the saved SCA.
+        mask_event_lr = get_LR_mask(
+            mask[j0:jend + 1, i0:iend + 1],
+            pixel_ratio=pixel_ratio,
+            nv_thres=nv_thres,
+        )
+        updated_scf = []
+        valid_hr_area = np.sum(~mask[j0:jend + 1, i0:iend + 1])
+        valid_lr_area = np.sum(~mask_event_lr)
+        final_sca = []
+        final_cloud = []
+        final_valid = []
+        final_sca_lr = []
+        final_cloud_lr = []
+        for time_index in range(stack_HR.shape[2]):
+            snow_map = stack_HR[:, :, time_index]
+            scf_map = scf(
+                snow_map,
+                pixel_ratio=pixel_ratio,
+                codes=CODES,
+                nv_thres=nv_thres,
+            )
+            updated_scf.append(scf_map)
+            final_valid.append(np.sum(snow_map <= 100))
+            final_cloud.append(np.sum(snow_map == 205) * 100 / valid_hr_area)
+            final_sca.append(np.sum(snow_map == 100) * 100 / valid_hr_area)
+            final_cloud_lr.append(np.sum(scf_map == 205) * 100 / valid_lr_area)
+            lr_valid = np.logical_and.reduce(
+                (~mask_event_lr, scf_map >= 0, scf_map <= 100)
+            )
+            final_sca_lr.append(np.sum(scf_map[lr_valid]) / valid_lr_area)
+        stack_SCF = np.moveaxis(np.asarray(updated_scf), 0, -1)
+        df['valid HR final'] = final_valid
+        df['SCA final'] = final_sca
+        df['Cloud final'] = final_cloud
+        df['SCA LR final'] = final_sca_lr
+        df['Cloud LR final'] = final_cloud_lr
+        df['event pixels changed'] = event_changed_mask.sum(axis=(0, 1))
+        print(
+            "Event-driven 50 m retiming: "
+            f"{event_diagnostics['retimed_transitions']} accumulation transitions; "
+            f"{event_diagnostics['changed_pixel_times']} pixel/time values changed. "
+            "Baseline melt transitions were preserved."
+        )
     
-
-    i0, iend, j0, jend = indices_HR
-    valid_hr_mask = ~np.asarray(mask[j0:jend+1, i0:iend+1], dtype=bool)
-    # stack_HR = compare_hr_to_sca_probabilities(
-    #     stack_HR,
-    #     CP_sca_dic,
-    #     sca_range_dic,
-    #     valid_mask=valid_hr_mask,
-    # )
-
-    # Keep the final summary consistent with the corrected HR output.
-    valid_hr_pixels = np.sum(valid_hr_mask)
-    df['SCA final'] = [
-        np.sum(stack_HR[:, :, index] == 100) * 100 / valid_hr_pixels
-        for index in range(stack_HR.shape[2])
-    ]
-    df['Cloud final'] = [
-        np.sum(stack_HR[:, :, index] == 205) * 100 / valid_hr_pixels
-        for index in range(stack_HR.shape[2])
-    ]
-
     after_gam = dt.now()
     print(after_gam - after_interp_time)
     
@@ -360,13 +524,19 @@ def run_daily_sca(config_path):
     # save final outputs
     df.to_csv(final_csv)
     
+    i0, iend, j0, jend = indices_HR
     info_new = get_new_info(mask, info, indices_HR)
     
     # apply water mask
     stack_HR[water[j0:jend+1,i0:iend+1]==1] = 210
     
     # apply glacier mask
-    # stack_HR[glacier[j0:jend+1,i0:iend+1]==1] = 215
+    stack_HR[glacier[j0:jend+1,i0:iend+1]==1] = 215
+    reconstruction_method[
+        mask[j0:jend+1, i0:iend+1]
+        | (water[j0:jend+1, i0:iend+1] == 1)
+        | (glacier[j0:jend+1, i0:iend+1] == 1)
+    ] = 0
     
     # save intermediate pickle
     if outformat=='pickle':
@@ -374,8 +544,28 @@ def run_daily_sca(config_path):
             pickle.dump(stack_HR, file)
             
     elif outformat =='nc':
-        save_nc(final_ts, stack_HR, info_new, df, 'SCA', 'percentage', scale=1, 
-                dtype = 'int32', complevel = 9)
+        save_nc(
+            final_ts, stack_HR, info_new, df, 'SCA', 'percentage', scale=1,
+            dtype='int32', complevel=9,
+            auxiliary_vars={
+                'reconstruction_method': (
+                    reconstruction_method,
+                    {
+                        'long_name': 'pixel reconstruction method',
+                        'flag_values': np.array(
+                            [0, 1, 2, 3, 4, 5, 6], dtype=np.uint8
+                        ),
+                        'flag_meanings': (
+                            'not_applicable high_resolution_observation '
+                            'downscaled_observed_low_resolution '
+                            'interpolated_low_resolution '
+                            'gam_gap_fill historical_high_resolution_gap_fill '
+                            'event_driven_snowline_adjustment'
+                        ),
+                    },
+                )
+            },
+        )
     
     
     
@@ -471,13 +661,27 @@ def run_daily_sca(config_path):
     return
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":    
 
     if len(sys.argv) != 2:
-        print("Usage: python main.py path_to_config.json")
+        print("Usage: python main_new.py path_to_config.json")
     else:
-        # config_path = sys.argv[1]
-        config_path = r'/home/vpremier/Documents/git/dailyHR_SCA/config_careser.json'
+        
+        from dask_gateway import Gateway
+    
+        gateway = Gateway("http://10.8.244.185:30080")
+        
+        cluster = gateway.new_cluster()      # scheduler starts, 0 workers
+        cluster.scale(2)                     # ask for 2 workers
+        client = cluster.get_client()        # route all dask work here
+        
+        print(cluster.dashboard_link)        # watch it live in a browser
+        
+                
+        # # ... your normal dask code ...
+        
+        
+        config_path = sys.argv[1]
         start_time = time.time()
     
         run_daily_sca(config_path)
@@ -492,10 +696,6 @@ if __name__ == "__main__":
         print("\nThe daily HR SCA workflow run succefully.")
         print(f"Execution time: {elapsed_min} minutes and {elapsed_sec} seconds")
     
-
-
-
-
-
-
-
+        
+        client.close()                       # disconnect the local client
+        cluster.shutdown()                   # stop the workers and the scheduler
