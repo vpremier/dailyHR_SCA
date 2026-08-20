@@ -1,0 +1,20 @@
+{
+  "catchment": "Area06",
+  "hy_xxxx": "hy2021",
+  "emisphere": "South",
+  "HR_directories": {
+    "Sentinel2": "/mnt/CEPH_PROJECTS/SNOWCOP/Paloma/Area06/S2-new",
+    "Landsat8": "/mnt/CEPH_PROJECTS/SNOWCOP/Paloma/Area06/Landsat/L1-LC08-new",
+    "Landsat9": "/mnt/CEPH_PROJECTS/SNOWCOP/Paloma/Area06/Landsat/L1-LC09-new",
+    "Landsat7": "/mnt/CEPH_PROJECTS/SNOWCOP/Paloma/Area06/Landsat/L1-LE07-new"
+  },
+  "HR_pattern": "*/*_SnowFLAKES.tif",
+  "LR_directory": "/mnt/CEPH_PROJECTS/SNOWCOP/Paloma/Area06/MOD10A1",
+  "outfld": "/mnt/CEPH_PROJECTS/SNOWCOP/Paloma/Area06/daily_new",
+  "DEM_path": "/mnt/CEPH_PROJECTS/SNOWCOP/Paloma/Area06/S2-new/01_TEST_auxiliary_folder/DEM.tif",
+  "pixel_ratio": 10,
+  "outformat": "nc",
+  "exclude_LR": false,
+  "gapfilling_flag": true,
+  "downscaling_flag": true
+}

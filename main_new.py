@@ -27,6 +27,11 @@ from loading import *
 from downscaling import *
 from historical_block import run_hist_block
 from gam import run_gam
+from sca_probability_comparison import (
+    compare_hr_to_sca_probabilities,
+    compare_scf_to_sca_probabilities,
+)
+
 
 def run_daily_sca(config_path):
     
@@ -49,7 +54,7 @@ def run_daily_sca(config_path):
             date_end = f"20{hy_xxxx[4:6]}-03-31"
         elif emisphere == 'North':
             date_start = f"20{hy_xxxx[2:4]}-09-01" # MODIFICATO!
-            date_end = f"20{hy_xxxx[4:6]}-05-31"
+            date_end = f"20{hy_xxxx[4:6]}-07-31"
 
     elif "date_start" in config and "date_end" in config:
         hy_xxxx = None  # not used in this case
@@ -228,6 +233,23 @@ def run_daily_sca(config_path):
                                                       params_scf = params_scf, outfld = outfld, save=False, 
                                                       N_proc=-1)
     
+    params_scf = {'pixel_ratio':(info['X_Y_raster_size'][1],info['X_Y_raster_size'][0]),
+                  'nv_thres' : info['X_Y_raster_size'][0]*info['X_Y_raster_size'][1],
+                  'scf_min':False,
+                  'scf_max':False}
+    CP_sca_dic, occur_sca_dic, sca_range_dic = get_cp_scf(df_HR_complete, mask, info, indices_HR, delta, epsilon,
+                                                      codes=[205,210,255,254], snow_thres=snow_thres,
+                                                      params_scf = params_scf, outfld = outfld, save=False,
+                                                      N_proc=-1)
+
+
+    stack_SCF = compare_scf_to_sca_probabilities(stack_SCF,
+                                                 CP_sca_dic,
+                                                 sca_range_dic,
+                                                 cloud_code=205,
+                                                 )
+
+
     loading_time = dt.now()
     print(loading_time - begin_time)
     
@@ -261,6 +283,12 @@ def run_daily_sca(config_path):
                                                 stack_SCF_min, stack_SCF_max, df)
     
     
+    SCF_interp = compare_scf_to_sca_probabilities(SCF_interp,
+                                                 CP_sca_dic,
+                                                 sca_range_dic,
+                                                 cloud_code=205,
+                                                 )
+
     #%%
     """
     ----------Repeat the historical block  after the interpolation of SCF----------
@@ -304,6 +332,27 @@ def run_daily_sca(config_path):
                 nclusters=nclusters, lam_par=lam_par, cloud_thres_train = cloud_thres_train,
                 N_proc = 5, ow=OW)
     
+
+    i0, iend, j0, jend = indices_HR
+    valid_hr_mask = ~np.asarray(mask[j0:jend+1, i0:iend+1], dtype=bool)
+    # stack_HR = compare_hr_to_sca_probabilities(
+    #     stack_HR,
+    #     CP_sca_dic,
+    #     sca_range_dic,
+    #     valid_mask=valid_hr_mask,
+    # )
+
+    # Keep the final summary consistent with the corrected HR output.
+    valid_hr_pixels = np.sum(valid_hr_mask)
+    df['SCA final'] = [
+        np.sum(stack_HR[:, :, index] == 100) * 100 / valid_hr_pixels
+        for index in range(stack_HR.shape[2])
+    ]
+    df['Cloud final'] = [
+        np.sum(stack_HR[:, :, index] == 205) * 100 / valid_hr_pixels
+        for index in range(stack_HR.shape[2])
+    ]
+
     after_gam = dt.now()
     print(after_gam - after_interp_time)
     
@@ -311,7 +360,6 @@ def run_daily_sca(config_path):
     # save final outputs
     df.to_csv(final_csv)
     
-    i0, iend, j0, jend = indices_HR
     info_new = get_new_info(mask, info, indices_HR)
     
     # apply water mask
@@ -423,7 +471,7 @@ def run_daily_sca(config_path):
     return
 
 
-if __name__ == "__main__":    
+if __name__ == "__main__":
 
     if len(sys.argv) != 2:
         print("Usage: python main.py path_to_config.json")
@@ -451,5 +499,3 @@ if __name__ == "__main__":
 
 
 
-
-                

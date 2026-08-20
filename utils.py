@@ -417,6 +417,7 @@ def scf(array, pixel_ratio = 20, codes = [205, 210, 254, 255], nv_thres = 40,
             # check if the pixels are valid
             if any([erc in data_ij for erc in codes]):
                 nv_sum = sum([np.sum(data_ij == erc) for erc in codes])
+                lake_sum = np.sum(data_ij == 210)
                 
                 if scf_min:
                     aggregated[j, i] = np.sum(data_ij[data_ij <= 100]) / data_ij.size 
@@ -426,7 +427,7 @@ def scf(array, pixel_ratio = 20, codes = [205, 210, 254, 255], nv_thres = 40,
                                       nv_sum*100) / data_ij.size 
                 
                 
-                if scf_correct and nv_sum < nv_thres:
+                if scf_correct and (nv_sum - lake_sum) < nv_thres: # changed!!!
                     # calculate snow cover fraction
                     aggregated[j, i] = np.sum(data_ij[data_ij <= 100]) / (data_ij.size - nv_sum)
             else: 

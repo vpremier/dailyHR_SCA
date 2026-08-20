@@ -7,9 +7,9 @@
     "Landsat8": null,
     "Landsat9": null
   },
-  "HR_pattern": "*/SCF/*_SnowFLAKES.tif",
+  "HR_pattern": "*/*_SnowFLAKES.tif",
   "LR_directory": "/mnt/CEPH_PROJECTS/PROSNOW/Careser/MOD10A1",
-  "outfld": "/mnt/CEPH_PROJECTS/PROSNOW/Careser/daily_MOD10A1",
+  "outfld": "/mnt/CEPH_PROJECTS/PROSNOW/Careser/daily_MOD10A1_new",
   "DEM_path": "/mnt/CEPH_PROJECTS/PROSNOW/Careser/Sentinel2/01_TEST_auxiliary_folder/DEM.tif",
   "pixel_ratio": 25,
   "outformat": "nc",
