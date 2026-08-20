@@ -1,0 +1,45 @@
+{
+  "catchment": "Rofental",
+  "hy_xxxx": "hy2021",
+  "emisphere": "North",
+  "HR_directories": {
+    "Sentinel2": "/mnt/CEPH_PROJECTS/FRAM3S/Kathi/daily_SCA_downscaling/Rofental/Sentinel2",
+    "Landsat8": null,
+    "Landsat9": null
+  },
+  "HR_pattern": "*/SCF/*_SnowFLAKES.tif",
+  "LR_directory": "/mnt/CEPH_PROJECTS/FRAM3S/Kathi/daily_SCA_downscaling/Rofental/MOD10A1",
+  "outfld": "/mnt/CEPH_PROJECTS/FRAM3S/Kathi/daily_SCA_downscaling/Rofental/daily_MOD10A1_conservative_cleanup",
+  "DEM_path": "/mnt/CEPH_PROJECTS/FRAM3S/Kathi/daily_SCA_downscaling/Rofental/Sentinel2/01_TEST_auxiliary_folder/DEM.tif",
+  "pixel_ratio": 10,
+  "outformat": "nc",
+  "exclude_LR": false,
+  "gapfilling_flag": true,
+  "downscaling_flag": true,
+  "event_driven_interpolation": {
+    "enabled": true,
+    "model_output": "/mnt/CEPH_PROJECTS/FRAM3S/Kathi/DA_outputs/rofental/2020-2024/oA_rofental_2020-2024.nc",
+    "snow_depth_variable": "ens_mean_snowdepth_daily",
+    "temperature_variable": "ens_mean_temp_daily",
+    "station_x": null,
+    "station_y": null,
+    "automatic_station_target_elevation_m": 2500,
+    "min_snow_depth_increase_m": 0.02,
+    "max_event_temperature_c": 2.0,
+    "snow_phase_temperature_c": 0.0,
+    "lapse_rates_k_m": [
+      -0.0026,
+      -0.0035,
+      -0.0047,
+      -0.0053,
+      -0.0052,
+      -0.0053,
+      -0.0049,
+      -0.0047,
+      -0.0042,
+      -0.0033,
+      -0.0035,
+      -0.0031
+    ]
+  }
+}

@@ -7,6 +7,7 @@ Created on Wed May  6 12:53:45 2020
 import glob
 import pandas as pd
 import os
+import re
 from datetime import datetime as dt
 import numpy as np
 import xarray as xr
@@ -14,6 +15,7 @@ from joblib import Parallel, delayed
 from tqdm import tqdm
 from tqdm_joblib import tqdm_joblib
 import gc
+from collections.abc import Mapping
 
 
 from utils import *
@@ -27,34 +29,134 @@ def handle_duplicates(df, col_name):
     return df
 
 
-def load_df(HR_list, LR_list, date_start, date_end, 
+def discover_files(directory, pattern):
+    """Return sorted files matching ``pattern`` below ``directory``.
+
+    ``pattern`` is interpreted relative to ``directory`` and may contain
+    recursive ``**`` components.  Keeping discovery separate from the
+    processing code makes it possible to use a different layout for each
+    sensor.
+    """
+    if not directory:
+        return []
+    return sorted(
+        glob.glob(os.path.join(os.fspath(directory), pattern), recursive=True)
+    )
+
+
+def validate_raster_grid(path, reference_path, pixel_ratio=1, label="raster"):
+    """Validate that a raster is aligned with a reference HR grid."""
+    if not isinstance(pixel_ratio, int) or pixel_ratio < 1:
+        raise ValueError("pixel_ratio must be a positive integer")
+
+    reference_result = open_image(reference_path)
+    if reference_result is None:
+        raise FileNotFoundError(f"Could not open reference raster: {reference_path}")
+    raster_result = open_image(path)
+    if raster_result is None:
+        reference_result = None
+        reference = None
+        raise FileNotFoundError(f"Could not open {label}: {path}")
+    reference, reference_info = reference_result
+    raster, raster_info = raster_result
+
+    expected_size = (
+        reference.RasterXSize // pixel_ratio,
+        reference.RasterYSize // pixel_ratio,
+    )
+    actual_size = (raster.RasterXSize, raster.RasterYSize)
+    reference_gt = reference_info["geotransform"]
+    raster_gt = raster_info["geotransform"]
+    expected_gt = (
+        reference_gt[0],
+        reference_gt[1] * pixel_ratio,
+        reference_gt[2],
+        reference_gt[3],
+        reference_gt[4],
+        reference_gt[5] * pixel_ratio,
+    )
+
+    size_divisible = (
+        reference.RasterXSize % pixel_ratio == 0
+        and reference.RasterYSize % pixel_ratio == 0
+    )
+    transform_matches = np.allclose(
+        raster_gt, expected_gt, rtol=0, atol=1e-6
+    )
+    projection_matches = (
+        raster_info["projection"] == reference_info["projection"]
+    )
+    reference = None
+    raster = None
+
+    if not (
+        size_divisible
+        and actual_size == expected_size
+        and transform_matches
+        and projection_matches
+    ):
+        raise ValueError(
+            f"{label} is not aligned to the configured HR grid. "
+            f"Expected size {expected_size} and geotransform {expected_gt}, "
+            f"got size {actual_size} and geotransform {raster_gt}: {path}"
+        )
+
+
+def _path_frame(paths, column_prefix):
+    """Create one path column per same-day acquisition."""
+    records = []
+    for path in sorted(paths):
+        records.append(
+            {
+                "date": pd.Timestamp(dateFromFileName(path)),
+                "path": path,
+            }
+        )
+
+    if not records:
+        return pd.DataFrame()
+
+    paths_df = pd.DataFrame.from_records(records)
+    paths_df["acquisition"] = paths_df.groupby("date").cumcount() + 1
+    paths_df = paths_df.pivot(
+        index="date", columns="acquisition", values="path"
+    ).sort_index()
+    paths_df.columns = [
+        f"{column_prefix}{number}" for number in paths_df.columns
+    ]
+    return paths_df
+
+
+def load_df(HR_list, LR_list, date_start, date_end,
             validation_dates, exclude_LR=False):
     """
-    Creates a DataFrame with S2A, LC8, and LR file information within a date range.
-    """
-    
-    # Create DataFrames for additional HR datasets (Sentinel, Landsat, or others)
-    df_HR_complete = pd.DataFrame()
-    for i, hr_path in enumerate(HR_list):
-        if hr_path:
-            hr_dates = list(map(dateFromFileName, hr_path))
-            hr_name = f"HR_fileName{i+1}"  # Generate a name like "HR_file1", "HR_file2", etc.
-            df_hr = pd.DataFrame({hr_name: hr_path}, index=hr_dates)
-            df_HR_complete = pd.concat([df_HR_complete, df_hr], axis=1)
+    Create a daily table for any number of HR sensors and one LR product.
 
+    ``HR_list`` may be either the legacy list of per-sensor path lists or a
+    mapping from sensor name to path list.  Multiple acquisitions from the same
+    sensor and day are retained in separate columns.
+    """
+
+    if isinstance(HR_list, Mapping):
+        hr_sources = HR_list.items()
+    else:
+        hr_sources = ((str(i + 1), paths) for i, paths in enumerate(HR_list))
+
+    hr_frames = []
+    for sensor, paths in hr_sources:
+        if paths:
+            safe_sensor = re.sub(r"[^A-Za-z0-9]+", "_", str(sensor)).strip("_")
+            prefix = f"HR_fileName_{safe_sensor}_"
+            hr_frames.append(_path_frame(paths, prefix))
+
+    df_HR_complete = pd.concat(hr_frames, axis=1) if hr_frames else pd.DataFrame()
     df_HR_complete.fillna('M', inplace=True)
     df_HR_complete = df_HR_complete.sort_index()
 
-    # Create DataFrame for LR
-    LR_dates = list(map(dateFromFileName, LR_list))
+    df_LR = _path_frame(LR_list, "LR_fileName")
 
-    df_LR = pd.DataFrame({'LR_fileName': LR_list}, index=LR_dates)
-    df_LR = handle_duplicates(df_LR, "LR_fileName")
-
-
-    # Merge all datasets
     df = pd.concat([df_HR_complete, df_LR], axis=1, sort=False)
-    df = df.reindex(pd.date_range(start=date_start, end=date_end, 
+    df = df.reindex(pd.date_range(start=date_start, end=date_end,
                                   freq='D')).fillna('M')
 
     
@@ -68,7 +170,7 @@ def load_df(HR_list, LR_list, date_start, date_end,
 
     # Convert validation dates to datetime
     dates_val = [dt.strptime(d, "%Y-%m-%d") for d in validation_dates]
-    datesToTest = df_HR_complete.loc[dates_val]
+    datesToTest = df_HR_complete.reindex(dates_val).fillna('M')
 
     return df, df_HR_complete, datesToTest
 
