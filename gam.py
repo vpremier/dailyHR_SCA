@@ -20,9 +20,139 @@ from pygam import (LogisticGAM, s, l)
 import _pickle as pickle
 import matplotlib.gridspec as gridspec
 import gc
+from copy import deepcopy
 
 from utils import *
 from loading import *
+
+
+def get_CP_sca(sca, sca_range_dic, CP_sca_dic):
+    """Select the historical HR probability map for a basin-wide SCA value."""
+    if sca_range_dic is None or CP_sca_dic is None:
+        raise ValueError(
+            "CP_sca requires both sca_range_dic and CP_sca_dic"
+        )
+    if not CP_sca_dic:
+        raise ValueError("CP_sca_dic cannot be empty")
+
+    cp_shape = np.shape(next(iter(CP_sca_dic.values())))
+    cp_map = np.full(cp_shape, np.nan, dtype=float)
+
+    for key, (sca_lower, sca_upper) in sca_range_dic.items():
+        if key not in CP_sca_dic:
+            raise KeyError(f"Missing CP_sca map for SCA range {key}")
+        if sca_lower == 0:
+            in_range = sca_lower <= sca <= sca_upper
+        else:
+            in_range = sca_lower < sca <= sca_upper
+        if in_range:
+            cp_map[:] = np.asarray(CP_sca_dic[key])
+            break
+
+    # These two basin-wide states have deterministic spatial maps.
+    if sca == 0:
+        cp_map[:] = 0
+    elif sca == 100:
+        cp_map[:] = 1
+
+    return cp_map
+
+
+def get_CP_sca_samples(sca, sample, sca_range_dic, CP_sca_dic):
+    """Return CP_sca only at selected ``(row, column)`` coordinates."""
+    if sca_range_dic is None or CP_sca_dic is None:
+        raise ValueError(
+            "CP_sca requires both sca_range_dic and CP_sca_dic"
+        )
+    if not CP_sca_dic:
+        raise ValueError("CP_sca_dic cannot be empty")
+
+    if sca == 0:
+        return np.zeros(len(sample), dtype=float)
+    if sca == 100:
+        return np.ones(len(sample), dtype=float)
+
+    for key, (sca_lower, sca_upper) in sca_range_dic.items():
+        if key not in CP_sca_dic:
+            raise KeyError(f"Missing CP_sca map for SCA range {key}")
+        if sca_lower == 0:
+            in_range = sca_lower <= sca <= sca_upper
+        else:
+            in_range = sca_lower < sca <= sca_upper
+        if in_range:
+            cp_map = np.asarray(CP_sca_dic[key])
+            return cp_map[sample[:, 0], sample[:, 1]]
+
+    return np.full(len(sample), np.nan, dtype=float)
+
+
+def get_temporal_label_values(
+    stack_hr,
+    historical_dates,
+    target_date,
+    rows,
+    columns,
+    direction,
+):
+    """Find the nearest observed 0/100 label for selected pixels."""
+    stack_hr = np.asarray(stack_hr)
+    historical_dates = pd.DatetimeIndex(historical_dates)
+    rows = np.asarray(rows)
+    columns = np.asarray(columns)
+
+    if stack_hr.ndim != 3:
+        raise ValueError(
+            "stack_hr must have dimensions (row, column, time)"
+        )
+    if len(historical_dates) != stack_hr.shape[2]:
+        raise ValueError(
+            "historical_dates must match the stack time dimension"
+        )
+    if rows.shape != columns.shape:
+        raise ValueError("rows and columns must have the same shape")
+    if direction not in ("before", "after"):
+        raise ValueError("direction must be 'before' or 'after'")
+
+    target_date = pd.Timestamp(target_date)
+    if direction == "before":
+        candidate_indices = np.flatnonzero(
+            historical_dates < target_date
+        )
+        candidate_indices = candidate_indices[
+            np.argsort(historical_dates.asi8[candidate_indices])[::-1]
+        ]
+    else:
+        candidate_indices = np.flatnonzero(
+            historical_dates > target_date
+        )
+        candidate_indices = candidate_indices[
+            np.argsort(historical_dates.asi8[candidate_indices])
+        ]
+
+    values = np.full(rows.shape, np.nan, dtype=np.float32)
+    unresolved = np.arange(rows.size)
+    for time_index in candidate_indices:
+        if unresolved.size == 0:
+            break
+        candidates = stack_hr[
+            rows[unresolved], columns[unresolved], time_index
+        ]
+        valid = np.logical_or(candidates == 0, candidates == 100)
+        values[unresolved[valid]] = candidates[valid]
+        unresolved = unresolved[~valid]
+
+    return values
+
+
+def estimate_sca_from_scf(SCFMap, mask_LR):
+    """Estimate basin SCA from a coarse SCF map, excluding masked cells."""
+    valid_mask = np.logical_and.reduce(
+        (SCFMap >= 0, SCFMap <= 100, ~mask_LR)
+    )
+    denominator = SCFMap.size - np.sum(mask_LR)
+    if denominator == 0:
+        return np.nan
+    return np.sum(SCFMap[valid_mask]) / denominator
 
 
 
@@ -30,14 +160,16 @@ def create_training_set(csv_path, features, stack_HR_complete, df_HR_complete,
                         scf_range_dic, CP_scf_dic, mask, indices, dem_path, 
                         folder_list=None, nsamples = 1000, pixel_ratio = 20, 
                         nv_thres = 40, codes = [205, 210, 254, 255], 
-                        cloud_thres_train = 2, N_proc = -1):
+                        cloud_thres_train = 2, N_proc = -1,
+                        CP_sca_dic=None, sca_range_dic=None):
     
     # get the indices of valid pixels
     i0, iend, j0, jend = indices
     
     # list of the possible features
-    possible_features = ['SCA','elevation', 'slope','aspect','CP','ndsi_before',
-                         'ndsi_after', 'ndvi_before','ndvi_after', 'tc', 
+    possible_features = ['SCA','elevation', 'slope','aspect','CP','CP_sca',
+                         'label_before', 'label_after', 'ndsi_before',
+                         'ndsi_after', 'ndvi_before','ndvi_after', 'tc',
                          'skyview', 'wind', 'forest', 'doy','N_S_aspect',
                          'E_W_aspect']
     
@@ -56,25 +188,6 @@ def create_training_set(csv_path, features, stack_HR_complete, df_HR_complete,
     d = {k: [] for k in d}
     
     dic_features = load_GMfeatures(features, dem_path, indices)
-    # load all the features    
-    def load_cp(i):
-
-        SCFMap = scf(stack_HR_complete[:,:,i], pixel_ratio = pixel_ratio,
-                     codes = codes, nv_thres = nv_thres) 
-        
-        cp = get_CP(SCFMap, scf_range_dic, CP_scf_dic, pixel_ratio=pixel_ratio)
-        
-        SCFMap = None
-        
-        return cp
-        
-    if 'CP' in feature_list:
-            # load the CP stack for all the HR dates   
-            stack_CP = Parallel(n_jobs=N_proc)(delayed(load_cp)(i) for i in range(len(df_HR_complete)))
-        
-            stack_CP = np.moveaxis(np.array(stack_CP),0,-1)    
- 
-
     # load ndvi/ndsi for the complete time-series
     if any("ndvi" in f for f in feature_list):
 
@@ -159,7 +272,40 @@ def create_training_set(csv_path, features, stack_HR_complete, df_HR_complete,
             d['doy'].extend([date.timetuple().tm_yday]*nsamples)
             
         if 'CP' in feature_list:
-            d['CP'].extend(stack_CP[sample[:,0],sample[:,1],i])
+            SCFMap = scf(
+                stack_HR_complete[:, :, i], pixel_ratio=pixel_ratio,
+                codes=codes, nv_thres=nv_thres
+            )
+            cp_map = get_CP(
+                SCFMap, scf_range_dic, CP_scf_dic,
+                pixel_ratio=pixel_ratio
+            )
+            d['CP'].extend(cp_map[sample[:, 0], sample[:, 1]])
+            del SCFMap, cp_map
+
+        if 'CP_sca' in feature_list:
+            d['CP_sca'].extend(
+                get_CP_sca_samples(
+                    df_HR_complete.iloc[i]['sca_HR'], sample,
+                    sca_range_dic, CP_sca_dic
+                )
+            )
+
+        if 'label_before' in feature_list:
+            d['label_before'].extend(
+                get_temporal_label_values(
+                    stack_HR_complete, df_HR_complete.index, date,
+                    sample[:, 0], sample[:, 1], "before"
+                )
+            )
+
+        if 'label_after' in feature_list:
+            d['label_after'].extend(
+                get_temporal_label_values(
+                    stack_HR_complete, df_HR_complete.index, date,
+                    sample[:, 0], sample[:, 1], "after"
+                )
+            )
     
     
     df = pd.DataFrame(d)
@@ -176,10 +322,6 @@ def create_training_set(csv_path, features, stack_HR_complete, df_HR_complete,
         del ndsi_before
         del ndsi_after
         
-    if 'CP' in feature_list:
-        del stack_CP
-    
-    
     #clear memory
     gc.collect()
     
@@ -192,18 +334,36 @@ def train_gam(csv_path, pickle_path, features, terms, stack_HR_complete, df_HR_c
               scf_range_dic, CP_scf_dic, mask, indices, dem_path, folder_list=None,
               nsamples = 1000, pixel_ratio = 20, nv_thres = 40, codes = [205, 210, 254, 255],
               nclusters=5, lam_par={'lam_min':1e-2, 'lam_max': 1e4, 'n':100}, 
-              cloud_thres_train = 2, N_proc = -1, ow=False):
+              cloud_thres_train = 2, N_proc = -1, ow=False,
+              CP_sca_dic=None, sca_range_dic=None):
 
+    training_rebuilt = False
     if os.path.exists(csv_path) and not ow:
         # read dataframe with training samples from the saved csv file
         df_train = pd.read_csv(csv_path)
+        cached_features = [
+            column for column in df_train.columns
+            if column not in ('i', 'j', 'label', 'cluster')
+        ]
+        if cached_features != features:
+            training_rebuilt = True
+            df_train = create_training_set(
+                csv_path, features, stack_HR_complete, df_HR_complete,
+                scf_range_dic, CP_scf_dic, mask, indices, dem_path,
+                folder_list=folder_list, nsamples=nsamples,
+                pixel_ratio=pixel_ratio, nv_thres=nv_thres, codes=codes,
+                cloud_thres_train=cloud_thres_train, N_proc=N_proc,
+                CP_sca_dic=CP_sca_dic, sca_range_dic=sca_range_dic,
+            )
     else:
         #create the training set
+        training_rebuilt = True
         df_train = create_training_set(csv_path, features, stack_HR_complete, 
                         df_HR_complete, scf_range_dic, CP_scf_dic, mask, indices, dem_path, 
                         folder_list=folder_list, nsamples=nsamples, pixel_ratio=pixel_ratio, 
                         nv_thres = nv_thres, codes = codes,
-                        cloud_thres_train = cloud_thres_train, N_proc = N_proc)
+                        cloud_thres_train = cloud_thres_train, N_proc = N_proc,
+                        CP_sca_dic=CP_sca_dic, sca_range_dic=sca_range_dic)
     
     nFeature = len(features)
     
@@ -222,7 +382,7 @@ def train_gam(csv_path, pickle_path, features, terms, stack_HR_complete, df_HR_c
 #        X_xy_flt = X_xy[yhat==c]
 #        plt.scatter(X_xy_flt[:,0] , X_xy_flt[:,1])
 
-    if not os.path.exists(pickle_path) or ow:
+    if not os.path.exists(pickle_path) or ow or training_rebuilt:
         
         #set parameters to calibrate
         lams= np.random.uniform(lam_par['lam_min'], lam_par['lam_max'],
@@ -279,24 +439,28 @@ def train_gam(csv_path, pickle_path, features, terms, stack_HR_complete, df_HR_c
     X_test = np.array(df_train[df_train['cluster'] == c][features])
     X_train = np.array(df_train[df_train['cluster'] != c][features])
     
-    gam = LogisticGAM(terms = l(0, lam =data_spline['terms'][0]['lam'])+\
-                      s(1,lam =data_spline['terms'][1]['lam'])+ \
-                      s(2,lam =data_spline['terms'][2]['lam'])+\
-                      s(3, lam =data_spline['terms'][3]['lam'])+\
-                      s(4,lam =data_spline['terms'][4]['lam'])+\
-                      s(5,lam =data_spline['terms'][5]['lam'])).fit(X_train,y_train)
+    fitted_terms = deepcopy(terms)
+    for i in range(nFeature):
+        fitted_terms[i].lam = data_spline['terms'][i]['lam']
+    gam = LogisticGAM(terms=fitted_terms).fit(X_train, y_train)
                       
  
     # plotting
     plt.rcParams.update({'font.size':22})
-    fig = plt.figure(figsize = (30 ,  10))
-    gs1 = gridspec.GridSpec(2, 4)
+    plot_columns = min(4, nFeature)
+    plot_rows = int(np.ceil(nFeature / plot_columns))
+    fig = plt.figure(figsize=(7.5 * plot_columns, 5 * plot_rows))
+    gs1 = gridspec.GridSpec(plot_rows, plot_columns)
     gs1.update(wspace=0.2, hspace=0.3)
         
     titles = {'SCA':'SCA [%]','elevation': 'Elevation [m]','slope':'Slope [$^o$]',
               'N_S_aspect':'Northness [-]','E_W_aspect':'Eastness [-]', 
               'ndsi_before':'NDSI before [-]', 'ndsi_after':'NDSI after [-]',
-              'CP':'$P(\omega_{s}|SCF)$ [-]','aspect':'Aspect [$^o$]'}
+              'CP':'$P(\omega_{s}|SCF)$ [-]',
+              'CP_sca':'$P(\omega_{s}|SCA)$ [-]',
+              'label_before':'Previous observed snow class [-]',
+              'label_after':'Next observed snow class [-]',
+              'aspect':'Aspect [$^o$]'}
 
     for i, f in enumerate(features):
         ax = plt.subplot(gs1[i])
@@ -311,7 +475,7 @@ def train_gam(csv_path, pickle_path, features, terms, stack_HR_complete, df_HR_c
         ax.set_yticks([0,5])
         ax.set_yticklabels([0,5])
             
-        if i==0 or i==4:
+        if i % plot_columns == 0:
             ax.set_ylabel('logit(P($\omega_s$)) [-]')
         if f=='N_S_aspect':
             ax.set_xticks([])
@@ -325,7 +489,7 @@ def train_gam(csv_path, pickle_path, features, terms, stack_HR_complete, df_HR_c
         if f == 'ndsi_before' or f=='ndsi_after':
             ax.set_xlim(-1,1)
             
-        if i!=0 and i!=4:
+        if i % plot_columns != 0:
             ax.yaxis.set_ticklabels([])
             
     plt.gcf().subplots_adjust(bottom=0.1)
@@ -342,7 +506,8 @@ def run_gam(csv_path, pickle_path, features, terms, df, df_HR_complete,
             mask, indices, dem_path, folder_list=None,
             nsamples = 1000, pixel_ratio = 20, nv_thres = 40, codes = [205, 210, 254, 255],
             nclusters=5, lam_par={'lam_min':1e-2, 'lam_max': 1e4, 'n':100}, 
-            cloud_thres_train = 2, N_proc = -1, ow=False):
+            cloud_thres_train = 2, N_proc = -1, ow=False,
+            CP_sca_dic=None, sca_range_dic=None):
     
     # get the indices of valid pixels
     i0, iend, j0, jend = indices
@@ -354,7 +519,8 @@ def run_gam(csv_path, pickle_path, features, terms, df, df_HR_complete,
                     pixel_ratio = pixel_ratio, nv_thres = nv_thres, 
                     codes = codes, nclusters=nclusters, lam_par= lam_par, 
                     cloud_thres_train = cloud_thres_train, N_proc = N_proc, 
-                    ow=ow)
+                    ow=ow, CP_sca_dic=CP_sca_dic,
+                    sca_range_dic=sca_range_dic)
     
     
     mask_LR = get_LR_mask(mask[j0:jend+1,i0:iend+1], pixel_ratio=pixel_ratio, 
@@ -366,8 +532,8 @@ def run_gam(csv_path, pickle_path, features, terms, df, df_HR_complete,
     
     # consider the complete dataset but limted at 5 months before
     # and after the analysed period
-    begin = df.index[0].date()-pd.Timedelta(days=150)
-    end = df.index[-1].date()+pd.Timedelta(days=150)
+    begin = df.index[0].normalize() - pd.Timedelta(days=150)
+    end = df.index[-1].normalize() + pd.Timedelta(days=150)
     # df_tmp = df_HR_complete[begin:end]
     df_tmp = df_HR_complete.loc[(df_HR_complete.index >= begin) & (df_HR_complete.index <= end)]
     
@@ -417,7 +583,9 @@ def run_gam(csv_path, pickle_path, features, terms, df, df_HR_complete,
         ndsi_before = ndsi_before_complete.reindex({"time": df.index})
         ndsi_before = ndsi_before.ffill(dim='time')
         try:
-            ndsi_before[:,:,0] = ndsi_before_complete.sel(time=df_tmp.truncate(after=df.index[0].date()).index[-1])
+            ndsi_before[:,:,0] = ndsi_before_complete.sel(
+                time=df_tmp.truncate(after=df.index[0].normalize()).index[-1]
+            )
         except:
             ndsi_before[:,:,0] = ndsi_before_complete.sel(time=df_tmp.index[0])
         
@@ -425,7 +593,9 @@ def run_gam(csv_path, pickle_path, features, terms, df, df_HR_complete,
         
         ndsi_after = ndsi_after_complete.reindex({"time": df.index})
         ndsi_after = ndsi_after.bfill(dim='time')
-        ndsi_after[:,:,-1] = ndsi_after_complete.sel(time=df_tmp.truncate(before=df.index[-1].date()).index[0])
+        ndsi_after[:,:,-1] = ndsi_after_complete.sel(
+            time=df_tmp.truncate(before=df.index[-1].normalize()).index[0]
+        )
         
         del ndsi_after_complete
 
@@ -442,6 +612,31 @@ def run_gam(csv_path, pickle_path, features, terms, df, df_HR_complete,
             mask_rec = np.logical_and.reduce((snowMap == 205, ndsi_mask_bef,ndsi_mask_aft))
         else:
             mask_rec = snowMap == 205
+
+        temporal_label_values = {}
+        temporal_features = [
+            feature for feature in ('label_before', 'label_after')
+            if feature in features
+        ]
+        if temporal_features and np.any(mask_rec):
+            rows, columns = np.where(mask_rec)
+            temporal_valid = np.ones(rows.size, dtype=bool)
+            for feature in temporal_features:
+                direction = feature.removeprefix('label_')
+                values = get_temporal_label_values(
+                    stack_tmp, df_tmp.index, date, rows, columns, direction
+                )
+                temporal_label_values[feature] = values
+                temporal_valid &= np.isfinite(values)
+
+            valid_temporal_mask = np.zeros(mask_rec.shape, dtype=bool)
+            valid_temporal_mask[
+                rows[temporal_valid], columns[temporal_valid]
+            ] = True
+            mask_rec &= valid_temporal_mask
+            for feature in temporal_features:
+                temporal_label_values[feature] = \
+                    temporal_label_values[feature][temporal_valid]
         
   
         
@@ -471,12 +666,27 @@ def run_gam(csv_path, pickle_path, features, terms, df, df_HR_complete,
             if any("ndsi" in f for f in features):
                 test_dic['ndsi_before'] = np.array(ndsi_before[:,:,i])[mask_rec].flatten()
                 test_dic['ndsi_after'] = np.array(ndsi_after[:,:,i])[mask_rec].flatten()
+
+            for feature, values in temporal_label_values.items():
+                test_dic[feature] = values
                 
+            if 'SCA' in features or 'CP_sca' in features:
+                sca = estimate_sca_from_scf(SCFMap, mask_LR)
+
             if 'SCA' in features:
-                valid_mask = np.logical_and.reduce((SCFMap>=0,SCFMap<=100,~mask_LR))
-                sca = (np.sum(SCFMap[valid_mask]))/((np.shape(SCFMap)[0]*np.shape(SCFMap)[1]) - \
-                       np.sum(mask_LR))    
                 test_dic['SCA'] = [sca]*np.sum(mask_rec).item(0)
+
+            if 'CP_sca' in features:
+                cp_sca_map = get_CP_sca(
+                    sca, sca_range_dic, CP_sca_dic
+                )
+                cp_sca_map[
+                    np.logical_and(
+                        np.isnan(cp_sca_map),
+                        ~mask[j0:jend+1, i0:iend+1],
+                    )
+                ] = 0.5
+                test_dic['CP_sca'] = cp_sca_map[mask_rec].flatten()
             
                 
             X_test =  np.vstack([test_dic[key] for key in features]).transpose()

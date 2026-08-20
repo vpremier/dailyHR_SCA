@@ -417,7 +417,6 @@ def scf(array, pixel_ratio = 20, codes = [205, 210, 254, 255], nv_thres = 40,
             # check if the pixels are valid
             if any([erc in data_ij for erc in codes]):
                 nv_sum = sum([np.sum(data_ij == erc) for erc in codes])
-                lake_sum = np.sum(data_ij == 210)
                 
                 if scf_min:
                     aggregated[j, i] = np.sum(data_ij[data_ij <= 100]) / data_ij.size 
@@ -427,7 +426,7 @@ def scf(array, pixel_ratio = 20, codes = [205, 210, 254, 255], nv_thres = 40,
                                       nv_sum*100) / data_ij.size 
                 
                 
-                if scf_correct and (nv_sum - lake_sum) < nv_thres: # changed!!!
+                if scf_correct and nv_sum < nv_thres:
                     # calculate snow cover fraction
                     aggregated[j, i] = np.sum(data_ij[data_ij <= 100]) / (data_ij.size - nv_sum)
             else: 
@@ -461,7 +460,7 @@ def load_ts(path):
 
 
 def save_nc(outname, array, info, df, varname, unit, scale=1, dtype = 'int32',
-            complevel = 9):
+            complevel = 9, auxiliary_vars=None):
    
 
     time = df.index
@@ -500,6 +499,26 @@ def save_nc(outname, array, info, df, varname, unit, scale=1, dtype = 'int32',
     
         da = da.transpose("time", "y", "x")
 
+        if auxiliary_vars:
+            data_vars = {varname: da}
+            for auxiliary_name, auxiliary in auxiliary_vars.items():
+                if isinstance(auxiliary, tuple):
+                    auxiliary_array, auxiliary_attrs = auxiliary
+                else:
+                    auxiliary_array, auxiliary_attrs = auxiliary, {}
+                if np.shape(auxiliary_array) != np.shape(array):
+                    raise ValueError(
+                        f"Auxiliary variable {auxiliary_name!r} has shape "
+                        f"{np.shape(auxiliary_array)}, expected {np.shape(array)}"
+                    )
+                data_vars[auxiliary_name] = xr.DataArray(
+                    auxiliary_array,
+                    dims=["y", "x", "time"],
+                    coords={"x": x, "y": y, "time": time},
+                    attrs=auxiliary_attrs,
+                ).transpose("time", "y", "x")
+            da = xr.Dataset(data_vars)
+
     if os.path.exists(outname):
         print("The output netcdf already exists")
         da_0 = load_ts(outname)
@@ -521,8 +540,14 @@ def save_nc(outname, array, info, df, varname, unit, scale=1, dtype = 'int32',
                          
     da.rio.write_coordinate_system("epsg:" + srs.GetAttrValue('AUTHORITY',1))
     
-    encode = {varname: {'zlib': True, 'complevel':complevel, 
-                        'dtype': dtype}} 
+    encode = {varname: {'zlib': True, 'complevel':complevel,
+                        'dtype': dtype}}
+    if isinstance(da, xr.Dataset):
+        for auxiliary_name in da.data_vars:
+            if auxiliary_name != varname:
+                encode[auxiliary_name] = {
+                    'zlib': True, 'complevel': complevel, 'dtype': 'uint8'
+                }
     
     da.to_netcdf(outname, encoding=encode)
     
@@ -542,6 +567,8 @@ def dateFromFileName(string):
         the date  
     """
     match = re.search(r'\d{8}', string)
+    if match is None:
+        raise ValueError(f"No YYYYMMDD date found in file name: {string}")
     date = datetime.strptime(match.group(), '%Y%m%d').date()
     
     return(date)
@@ -705,7 +732,13 @@ def get_CP(SCFMap, scf_range_dic, CP_scf_dic, pixel_ratio=20):
 
 
 
-def interpolate_scf(stack_SCF, stack_SCF_min, stack_SCF_max, df):
+def interpolate_scf(stack_SCF, stack_SCF_min, stack_SCF_max, df,
+                    return_interpolation_mask=False):
+    """Fill missing coarse SCF through time.
+
+    The optional mask identifies only cells that changed from missing (205 or
+    NaN) to a valid 0--100 value in this exact interpolation operation.
+    """
     # convert to xarray to perform the linear interpolation
     SCF = xr.DataArray(stack_SCF, dims=('x', 'y','time'), 
                        coords={'time': df.index})
@@ -728,9 +761,14 @@ def interpolate_scf(stack_SCF, stack_SCF_min, stack_SCF_max, df):
     
     del SCF_max
     
-    SCF_interp = np.array(SCF_interp)
-    SCF_min_interp = np.array(SCF_min_interp)
-    SCF_max_interp = np.array(SCF_max_interp)
+    SCF_interp = np.asarray(SCF_interp, dtype=np.float32)
+    SCF_min_interp = np.asarray(SCF_min_interp, dtype=np.float32)
+    SCF_max_interp = np.asarray(SCF_max_interp, dtype=np.float32)
+
+    interpolation_mask = np.logical_and(
+        np.logical_or(~np.isfinite(stack_SCF), np.asarray(stack_SCF) == 205),
+        np.logical_and(SCF_interp >= 0, SCF_interp <= 100),
+    )
     
     valid_mask = np.logical_and(SCF_interp>=0,SCF_interp<=100)
             
@@ -740,7 +778,10 @@ def interpolate_scf(stack_SCF, stack_SCF_min, stack_SCF_max, df):
     SCF_interp[c_min] = SCF_min_interp[c_min]
     SCF_interp[c_max] = SCF_max_interp[c_max]
     
-    return SCF_interp, SCF_min_interp, SCF_max_interp  
+    result = (SCF_interp, SCF_min_interp, SCF_max_interp)
+    if return_interpolation_mask:
+        return (*result, interpolation_mask)
+    return result
 
 
 

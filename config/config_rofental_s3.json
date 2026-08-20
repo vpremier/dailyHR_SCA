@@ -1,0 +1,29 @@
+{
+  "catchment": "Rofental",
+  "hy_xxxx": "hy2223",
+  "emisphere": "North",
+  "HR_directories": {
+    "Sentinel2": {
+      "directory": "/mnt/CEPH_PROJECTS/FRAM3S/Kathi/daily_SCA_downscaling/Rofental/Sentinel2",
+      "pattern": "*/SCF/*_SnowFLAKES.tif"
+    },
+    "Landsat8": {
+      "directory": "/mnt/CEPH_PROJECTS/FRAM3S/Kathi/daily_SCA_downscaling/Rofental_S3_test/Landsat8",
+      "pattern": "*/*_SnowFLAKES.tif"
+    },
+    "Landsat9": {
+      "directory": "/mnt/CEPH_PROJECTS/FRAM3S/Kathi/daily_SCA_downscaling/Rofental_S3_test/Landsat9",
+      "pattern": "*/*_SnowFLAKES.tif"
+    }
+  },
+  "HR_pattern": "*/SCF/*_SnowFLAKES.tif",
+  "LR_directory": "/mnt/CEPH_PROJECTS/FRAM3S/Kathi/daily_SCA_downscaling/Rofental_S3_test/Sentinel3",
+  "LR_pattern": "SCF_S3_*.tif",
+  "outfld": "/mnt/CEPH_PROJECTS/FRAM3S/Kathi/daily_SCA_downscaling/Rofental_S3_test/daily_Sentinel3",
+  "DEM_path": "/mnt/CEPH_PROJECTS/FRAM3S/Kathi/daily_SCA_downscaling/Rofental_S3_test/Landsat8/01_TEST_auxiliary_folder/DEM.tif",
+  "pixel_ratio": 5,
+  "outformat": "nc",
+  "exclude_LR": false,
+  "gapfilling_flag": true,
+  "downscaling_flag": true
+}
