@@ -220,23 +220,31 @@ def constrain_scf_with_historical_bounds(
     inplace=False,
     return_diagnostics=True,
     return_change_count=False,
+    stack_hr=None,
+    pixel_ratio=20,
+    nv_thres=40,
+    clip_valid=True,
 ):
-    """Constrain SCF maps using min/max values from similar HR-derived maps.
+    """Prefer same-date HR-derived SCF, then apply historical min/max bounds.
 
-    Similarity is evaluated only where the target map is clear and outside the
-    LR mask. An explicit ``cloud_mask`` can preserve the pre-interpolation cloud
-    footprint while evaluating an interpolated stack. The tests mirror
-    historical HR gap-filling: catchment mean SCA and mean absolute pixelwise
-    SCF difference must both be within their respective thresholds. Same-date
-    historical maps are excluded when dates are supplied.
+    When ``stack_hr`` is supplied, it is first aggregated to the LR grid. Every
+    valid same-date aggregate replaces the corresponding value in ``stack_scf``
+    and is not subsequently clipped by analogue bounds. Similarity is evaluated
+    from this combined map, only where it is clear and outside the LR mask. An
+    explicit ``cloud_mask`` can preserve the pre-interpolation cloud footprint;
+    cells replaced from HR are considered clear. The tests mirror historical HR
+    gap-filling: catchment mean SCA and mean absolute pixelwise SCF difference
+    must both be within their respective thresholds. Same-date historical maps
+    are excluded when dates are supplied.
 
     By default, returns the corrected stack, historical minimum, historical
     maximum, and number of valid analogue observations for every LR pixel and
     date. ``inplace=True`` avoids copying a floating-point target stack.
     ``return_diagnostics=False`` avoids allocating the three diagnostic stacks.
-    If ``return_change_count`` is enabled, the number of adjusted cells is
-    appended to the result (or returned with the corrected stack when
-    diagnostics are disabled).
+    If ``return_change_count`` is enabled, the number of cells changed by
+    either same-date HR replacement or historical bounds is appended to the
+    result (or returned with the corrected stack when diagnostics are
+    disabled).
     """
     stack_scf = np.asarray(stack_scf)
     historical_scf = np.asarray(historical_scf)
@@ -248,6 +256,19 @@ def constrain_scf_with_historical_bounds(
         raise ValueError("SCF stacks must have dimensions (row, column, time)")
     if stack_scf.shape[:2] != historical_scf.shape[:2]:
         raise ValueError("Target and historical SCF grids must match")
+
+    hr_derived_scf = None
+    if stack_hr is not None:
+        hr_derived_scf = aggregate_hr_stack_to_scf(
+            stack_hr,
+            pixel_ratio=pixel_ratio,
+            nv_thres=nv_thres,
+        )
+        if hr_derived_scf.shape != stack_scf.shape:
+            raise ValueError(
+                "Aggregated stack_hr must match the target SCF stack; "
+                f"got {hr_derived_scf.shape} and {stack_scf.shape}"
+            )
 
     if mask_lr is None:
         mask_lr = np.zeros(stack_scf.shape[:2], dtype=bool)
@@ -274,17 +295,33 @@ def constrain_scf_with_historical_bounds(
         raise ValueError("history_chunk_size must be a positive integer")
 
     corrected = stack_scf if inplace else stack_scf.copy()
+    hr_available = np.zeros(stack_scf.shape, dtype=bool)
+    changed_count = 0
+    if hr_derived_scf is not None:
+        hr_available = np.logical_and.reduce(
+            (
+                np.isfinite(hr_derived_scf),
+                hr_derived_scf >= 0,
+                hr_derived_scf <= 100,
+            )
+        )
+        hr_available &= ~mask_lr[:, :, None]
+        replaced = hr_available & (
+            ~np.isfinite(corrected) | (corrected != hr_derived_scf)
+        )
+        changed_count += np.count_nonzero(replaced)
+        corrected[hr_available] = hr_derived_scf[hr_available]
+        cloud_mask = cloud_mask & ~hr_available
+
     if return_diagnostics:
         diagnostic_dtype = np.result_type(historical_scf.dtype, np.float32)
         lower_stack = np.full(stack_scf.shape, np.nan, dtype=diagnostic_dtype)
         upper_stack = np.full(stack_scf.shape, np.nan, dtype=diagnostic_dtype)
         occurrence_stack = np.zeros(stack_scf.shape, dtype=np.int32)
-    changed_count = 0
-
     for i in range(stack_scf.shape[2]):
         target_date = None if target_dates is None else target_dates[i]
         lower, upper, occurrence = _bounds_for_map(
-            stack_scf[:, :, i],
+            corrected[:, :, i],
             historical_scf,
             mask_lr,
             cloud_mask[:, :, i],
@@ -307,10 +344,15 @@ def constrain_scf_with_historical_bounds(
                 corrected[:, :, i] >= 0,
                 corrected[:, :, i] <= 100,
                 ~mask_lr,
+                ~hr_available[:, :, i],
             )
         )
-        below = np.logical_and(valid_target, corrected[:, :, i] < lower)
-        above = np.logical_and(valid_target, corrected[:, :, i] > upper)
+        below = np.logical_and(
+            valid_target & clip_valid, corrected[:, :, i] < lower
+        )
+        above = np.logical_and(
+            valid_target & clip_valid, corrected[:, :, i] > upper
+        )
         changed_count += np.count_nonzero(below) + np.count_nonzero(above)
         corrected[:, :, i][below] = lower[below]
         corrected[:, :, i][above] = upper[above]
@@ -323,3 +365,54 @@ def constrain_scf_with_historical_bounds(
     if return_change_count:
         return corrected, changed_count
     return corrected
+
+
+def constrain_and_reconstruct_scf(
+    stack_scf,
+    historical_scf,
+    target_dates,
+    historical_dates,
+    *,
+    stack_hr=None,
+    mask_lr=None,
+    cell_weights=None,
+    anchor_observation_mask=None,
+    pixel_ratio=20,
+    nv_thres=40,
+    top_k=10,
+    pixelwise_window_days=5,
+    max_anchor_cloud_fraction=0.1,
+    seasonal_penalty=5.0,
+    spatial_penalty=0.25,
+):
+    """Correct same-date HR SCF and reconstruct missing SCF in one operation."""
+    target = np.asarray(stack_scf)
+    if stack_hr is not None:
+        target = constrain_scf_with_historical_bounds(
+            target,
+            historical_scf,
+            mask_lr=mask_lr,
+            stack_hr=stack_hr,
+            pixel_ratio=pixel_ratio,
+            nv_thres=nv_thres,
+            clip_valid=False,
+            target_dates=target_dates,
+            historical_dates=historical_dates,
+            return_diagnostics=False,
+        )
+    from sca_constrained_reconstruction import reconstruct_scf_from_sca
+    return reconstruct_scf_from_sca(
+        target,
+        historical_scf,
+        target_dates,
+        historical_dates,
+        mask_lr=mask_lr,
+        cell_weights=cell_weights,
+        anchor_observation_mask=anchor_observation_mask,
+        max_anchor_cloud_fraction=max_anchor_cloud_fraction,
+        pixelwise_window_days=pixelwise_window_days,
+        top_k=top_k,
+        pixelwise_as_sca_constraint=False,
+        seasonal_penalty=seasonal_penalty,
+        spatial_penalty=spatial_penalty,
+    )

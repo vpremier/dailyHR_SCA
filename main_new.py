@@ -33,6 +33,11 @@ from reconstruction_provenance import EVENT_DRIVEN_SNOWLINE_ADJUSTMENT
 from historical_scf_bounds import (
     aggregate_hr_stack_to_scf,
     constrain_scf_with_historical_bounds,
+    constrain_and_reconstruct_scf,
+)
+from sca_constrained_reconstruction import (
+    lr_cell_weights_from_mask,
+    reconstruct_scf_from_sca,
 )
 
 
@@ -43,6 +48,7 @@ def run_daily_sca(config_path):
     
     config = load_config(config_path)
     event_config = config.get("event_driven_interpolation", {})
+    sca_interpolation_config = config.get("sca_constrained_interpolation", {})
 
     # catchment name
     catchment = config['catchment']
@@ -275,6 +281,16 @@ def run_daily_sca(config_path):
                                  cloud_thres=95, compute_stats=True)
     observed_lr_mask = np.logical_and(stack_SCF >= 0, stack_SCF <= 100)
     observed_scf_cloud_mask = ~observed_lr_mask
+    observed_hr_scf = aggregate_hr_stack_to_scf(
+        stack_HR,
+        pixel_ratio=pixel_ratio,
+        nv_thres=nv_thres,
+    )
+    sca_anchor_observation_mask = observed_lr_mask | np.logical_and(
+        observed_hr_scf >= 0,
+        observed_hr_scf <= 100,
+    )
+    del observed_hr_scf
 
     # Build the LR historical archive once from all available HR maps. For
     # every target MODIS map, retain only analogous historical scenes and use
@@ -292,6 +308,9 @@ def run_daily_sca(config_path):
     stack_SCF, observed_bound_changes = constrain_scf_with_historical_bounds(
         stack_SCF,
         historical_SCF,
+        stack_hr=stack_HR,
+        pixel_ratio=pixel_ratio,
+        nv_thres=nv_thres,
         mask_lr=analysis_mask_LR,
         cloud_mask=observed_scf_cloud_mask,
         target_dates=df.index,
@@ -305,8 +324,8 @@ def run_daily_sca(config_path):
         return_change_count=True,
     )
     print(
-        "Historical SCF bounds adjusted "
-        f"{observed_bound_changes} observed LR pixel/time cells."
+        "Same-date HR aggregation and historical SCF bounds adjusted "
+        f"{observed_bound_changes} LR pixel/time cells before reconstruction."
     )
     del observed_scf_cloud_mask
                                  
@@ -357,6 +376,37 @@ def run_daily_sca(config_path):
         reconstruction_method[
             (provenance_hist1 == source_code) & (reconstruction_method == 0)
         ] = source_code
+
+    # Re-apply same-date HR precedence after historical reconstruction. This
+    # also constrains the remaining observed LR values before they become hard
+    # anchors for the basin-SCA reconstruction below.
+    posthist_cloud_mask = np.logical_or(
+        ~np.isfinite(stack_SCF),
+        np.logical_or(stack_SCF < 0, stack_SCF > 100),
+    )
+    stack_SCF, posthist_bound_changes = constrain_scf_with_historical_bounds(
+        stack_SCF,
+        historical_SCF,
+        stack_hr=stack_HR,
+        pixel_ratio=pixel_ratio,
+        nv_thres=nv_thres,
+        mask_lr=analysis_mask_LR,
+        cloud_mask=posthist_cloud_mask,
+        target_dates=df.index,
+        historical_dates=df_HR_complete.index,
+        sca_thres=gf_thres['scf_thres'],
+        sim_thres=gf_thres['sim_thres'],
+        occur_thres=gf_thres['occur_thres'],
+        cloud_thres=gf_thres['cloud_thres'],
+        inplace=True,
+        return_diagnostics=False,
+        return_change_count=True,
+    )
+    print(
+        "Same-date HR aggregation and historical SCF bounds adjusted "
+        f"{posthist_bound_changes} LR pixel/time cells after reconstruction."
+    )
+    del posthist_cloud_mask
     
     before_interp_time = dt.now()
     print(before_interp_time - loading_time)
@@ -377,40 +427,78 @@ def run_daily_sca(config_path):
         )["elevation"]
         i0, iend, j0, jend = indices_HR
         valid_event_pixels = ~mask[j0:jend + 1, i0:iend + 1]
-    scf_interpolation_cloud_mask = np.logical_or(
-        ~np.isfinite(stack_SCF),
-        np.logical_or(stack_SCF < 0, stack_SCF > 100),
+    i0_hr, iend_hr, j0_hr, jend_hr = indices_HR
+    lr_cell_weights = lr_cell_weights_from_mask(
+        mask[j0_hr:jend_hr + 1, i0_hr:iend_hr + 1],
+        pixel_ratio,
+        target_shape=stack_SCF.shape[:2],
     )
-    (SCF_interp, SCF_min_interp, SCF_max_interp,
-     interpolation_mask) = interpolate_scf(
-        stack_SCF,
-        stack_SCF_min,
-        stack_SCF_max,
-        df,
-        return_interpolation_mask=True,
+    SCF_interp, interpolation_mask, scf_interpolation_diagnostics = \
+        constrain_and_reconstruct_scf(
+            stack_SCF,
+            historical_SCF,
+            df.index,
+            df_HR_complete.index,
+            stack_hr=stack_HR,
+            mask_lr=analysis_mask_LR,
+            cell_weights=lr_cell_weights,
+            anchor_observation_mask=sca_anchor_observation_mask,
+            pixel_ratio=pixel_ratio,
+            nv_thres=nv_thres,
+            max_anchor_cloud_fraction=sca_interpolation_config.get(
+                'max_anchor_cloud_fraction', gf_thres['cloud_thres']
+            ),
+            pixelwise_window_days=sca_interpolation_config.get(
+                'pixelwise_window_days', 5
+            ),
+            top_k=sca_interpolation_config.get('top_k', 10),
+            seasonal_penalty=1,
+            spatial_penalty=sca_interpolation_config.get(
+                'spatial_penalty', 0.25
+            ),
+        )
+    valid_interpolated = (
+        np.isfinite(SCF_interp)
+        & (SCF_interp >= 0)
+        & (SCF_interp <= 100)
+        & ~analysis_mask_LR[:, :, None]
     )
-    del SCF_min_interp, SCF_max_interp, stack_SCF_min, stack_SCF_max
-    SCF_interp, interpolated_bound_changes = constrain_scf_with_historical_bounds(
-        SCF_interp,
-        historical_SCF,
-        mask_lr=analysis_mask_LR,
-        cloud_mask=scf_interpolation_cloud_mask,
-        target_dates=df.index,
-        historical_dates=df_HR_complete.index,
-        sca_thres=gf_thres['scf_thres'],
-        sim_thres=gf_thres['sim_thres'],
-        occur_thres=gf_thres['occur_thres'],
-        cloud_thres=gf_thres['cloud_thres'],
-        inplace=True,
-        return_diagnostics=False,
-        return_change_count=True,
-    )
+    interpolation_weights = lr_cell_weights[:, :, None]
+    total_interpolation_weight = interpolation_weights.sum()
+    if total_interpolation_weight > 0:
+        scf_interpolation_diagnostics['achieved_sca'] = np.sum(
+            np.where(valid_interpolated, SCF_interp, 0.0)
+            * interpolation_weights,
+            axis=(0, 1),
+        ) / total_interpolation_weight
+    df['SCA LR interpolation target'] = \
+        scf_interpolation_diagnostics['target_sca']
+    df['SCA LR interpolation effective'] = \
+        scf_interpolation_diagnostics['effective_sca']
+    df['SCA LR interpolation achieved'] = \
+        scf_interpolation_diagnostics['achieved_sca']
+    df['SCF pixelwise lower-bound cells'] = np.isfinite(
+        scf_interpolation_diagnostics['pixelwise_lower_bound']
+    ).sum(axis=(0, 1))
+    df['LR anchor coverage'] = \
+        scf_interpolation_diagnostics['anchor_coverage'] * 100
+    analogue_dates = np.full(len(df), np.datetime64('NaT'), dtype='datetime64[D]')
+    analogue_indices = scf_interpolation_diagnostics['analogue_indices']
+    has_analogue = analogue_indices >= 0
+    analogue_dates[has_analogue] = np.asarray(
+        df_HR_complete.index, dtype='datetime64[D]'
+    )[analogue_indices[has_analogue]]
+    df['SCF historical analogue date'] = analogue_dates
     print(
-        "Historical SCF bounds adjusted "
-        f"{interpolated_bound_changes} interpolated LR pixel/time cells."
+        "Basin-SCA reconstruction filled "
+        f"{np.count_nonzero(interpolation_mask)} LR pixel/time cells from "
+        f"{np.count_nonzero(has_analogue)} "
+        "date-specific historical analogue assignments."
     )
-    del (historical_SCF, scf_interpolation_cloud_mask, analysis_mask_LR,
-         observed_lr_mask, stack_SCF)
+    del (historical_SCF, analysis_mask_LR, observed_lr_mask, stack_SCF,
+         stack_SCF_min, stack_SCF_max, lr_cell_weights,
+         scf_interpolation_diagnostics, sca_anchor_observation_mask,
+         valid_interpolated, interpolation_weights)
     if event_config.get("enabled", False):
         print(
             "Event-driven transition preparation: "
@@ -420,7 +508,8 @@ def run_daily_sca(config_path):
         )
 
     # The second historical reconstruction is intentionally omitted. The GAM
-    # receives the temporally interpolated and historically constrained SCF.
+    # receives an SCF map reconstructed jointly from target basin SCA and a
+    # historical spatial analogue.
     after_interp_time = dt.now()
     print(after_interp_time - before_interp_time)
     

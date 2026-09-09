@@ -35,7 +35,7 @@ from osgeo import gdal
 
 
 DEFAULT_FILE = Path(
-    "/mnt/CEPH_PROJECTS/PROSNOW/Careser/daily_MOD10A1_new/Careser_hy2526.nc"
+    "/mnt/CEPH_PROJECTS/SNOWCOP/Dataset_eotraining/daillySCA/Aguirre_hy2021_SCA_GAM.nc"
 )
 SPECIAL_COLORS = {
     200: "#f4a261",
@@ -60,16 +60,6 @@ SNOW_CMAP = matplotlib.colors.LinearSegmentedColormap.from_list(
     "positive_scf",
     ["#08306b", "#f7fbff"],
 )
-METHODS = {
-    0: ("Not applicable", "#d9d9d9"),
-    1: ("High-resolution SCA", "#2ca25f"),
-    2: ("Downscaled observed low-resolution SCA", "#3182bd"),
-    3: ("Interpolated low-resolution SCA", "#feb24c"),
-    4: ("GAM gap fill", "#de2d26"),
-    5: ("Historical HR gap fill", "#756bb1"),
-    6: ("Event-driven snowline adjustment", "#e7298a"),
-    7: ("Historical-shape adjustment", "#00a6a6"),
-}
 
 
 def parse_args() -> argparse.Namespace:
@@ -109,9 +99,12 @@ def parse_args() -> argparse.Namespace:
         help="Display label for the second reconstruction (default: filename)",
     )
     parser.add_argument(
-        "--method-variable",
-        default="reconstruction_method",
-        help="Per-pixel provenance variable (default: reconstruction_method)",
+        "--interpolated-lr",
+        type=Path,
+        help=(
+            "NetCDF containing the interpolated LR SCF (variable SCF). "
+            "If omitted, infer <...>_SCF_interp.nc next to the reconstruction."
+        ),
     )
     parser.add_argument(
         "--lr-dir",
@@ -610,16 +603,6 @@ def colorize(array: np.ndarray) -> np.ndarray:
     return rgba
 
 
-def colorize_method(array: np.ndarray) -> np.ndarray:
-    """Map reconstruction-method flags to stable categorical colors."""
-    rgba = np.empty(array.shape + (4,), dtype=float)
-    rgba[:] = plt.matplotlib.colors.to_rgba(METHODS[0][1])
-    for code, (_, color) in METHODS.items():
-        rgba[array == code] = plt.matplotlib.colors.to_rgba(color)
-    rgba[~np.isfinite(array)] = plt.matplotlib.colors.to_rgba(METHODS[0][1])
-    return rgba
-
-
 def pixel_at_coordinate(
     x: float,
     y: float,
@@ -648,9 +631,6 @@ def describe_pixel_value(value: float, panel: int) -> str:
     """Format an underlying raster value for the pixel inspector."""
     if not np.isfinite(value):
         return "No data"
-    if panel == 3:
-        code = int(round(value))
-        return f"{code}: {METHODS.get(code, ('Unknown method', ''))[0]}"
     rounded = int(round(value))
     if np.isclose(value, rounded) and rounded in SPECIAL_LABELS:
         return f"{rounded}: {SPECIAL_LABELS[rounded]}"
@@ -713,6 +693,7 @@ def main() -> None:
         )
 
     datasets: list[xr.Dataset] = []
+    interpolated_lr_dataset = None
     try:
         datasets.append(xr.open_dataset(args.netcdf))
         if args.compare_netcdf is not None:
@@ -735,21 +716,21 @@ def main() -> None:
                     "The comparison reconstruction must use the same x/y grid"
                 )
 
-        methods: list[xr.DataArray | None] = []
-        for dataset, row_sca in zip(datasets, scas):
-            if args.method_variable not in dataset:
-                methods.append(None)
-                continue
-            method = get_cube(dataset, args.method_variable)
-            if method.sizes != row_sca.sizes:
-                raise ValueError(
-                    f"{args.method_variable!r} must match the SCA cube dimensions"
+        interpolated_lr_path = args.interpolated_lr
+        if interpolated_lr_path is None:
+            candidate = args.netcdf.with_name(
+                args.netcdf.name.replace("_SCA_GAM", "_SCF_interp")
+            )
+            if candidate.is_file():
+                interpolated_lr_path = candidate
+        interpolated_lr = None
+        if interpolated_lr_path is not None:
+            if not interpolated_lr_path.is_file():
+                raise FileNotFoundError(
+                    f"Interpolated LR NetCDF not found: {interpolated_lr_path}"
                 )
-            if not method.time.equals(row_sca.time):
-                raise ValueError(
-                    f"{args.method_variable!r} must use the same dates as SCA"
-                )
-            methods.append(method)
+            interpolated_lr_dataset = xr.open_dataset(interpolated_lr_path)
+            interpolated_lr = get_cube(interpolated_lr_dataset, "SCF")
 
         row_names = [args.label or args.netcdf.stem]
         if args.compare_netcdf is not None:
@@ -761,7 +742,7 @@ def main() -> None:
 
         row_count = len(scas)
         figure, axes = plt.subplots(
-            row_count, 4, figsize=(19, 5.2 * row_count), sharex=True, sharey=True,
+            row_count, 4, figsize=(19, 5.2 * row_count), sharex=False, sharey=False,
             squeeze=False,
         )
         figure.subplots_adjust(
@@ -783,8 +764,6 @@ def main() -> None:
                 initial = (
                     colorize(row_sca.isel(time=0).values)
                     if column == 0
-                    else colorize_method(blank)
-                    if column == 3
                     else colorize(blank)
                 )
                 row_images.append(
@@ -830,26 +809,10 @@ def main() -> None:
             Patch(facecolor=SPECIAL_COLORS[215], label="Glacier (215)"),
             Patch(facecolor=SPECIAL_COLORS[255], label="No data (255)"),
         ]
-        # Use two bounded legend areas. Long provenance labels otherwise spill
-        # into the special-value legend when both are attached to the figure.
         value_legend_axis = figure.add_axes((0.055, 0.055, 0.30, 0.145))
         value_legend_axis.axis("off")
         value_legend_axis.legend(
             handles=legend_items,
-            loc="center",
-            ncol=2,
-            mode="expand",
-            frameon=False,
-            fontsize=9,
-        )
-        method_legend = [
-            Patch(facecolor=color, label=label)
-            for code, (label, color) in METHODS.items() if code != 0
-        ]
-        method_legend_axis = figure.add_axes((0.40, 0.055, 0.52, 0.145))
-        method_legend_axis.axis("off")
-        method_legend_axis.legend(
-            handles=method_legend,
             loc="center",
             ncol=2,
             mode="expand",
@@ -933,7 +896,7 @@ def main() -> None:
             date_iso = np.datetime_as_string(sca.time.values[index], unit="D")
             date_key = date_iso.replace("-", "")
 
-            for row, (row_sca, method) in enumerate(zip(scas, methods)):
+            for row, row_sca in enumerate(scas):
                 row_dates = row_sca.time.values.astype("datetime64[D]")
                 matches = np.flatnonzero(row_dates == np.datetime64(date_iso))
                 if matches.size:
@@ -943,30 +906,34 @@ def main() -> None:
                     panel_extents[row][0] = reconstructed_extent
                     missing_labels[row][0].set_visible(False)
                     axes[row, 0].set_title("Reconstructed daily SCA", y=1.02)
-                    if method is not None:
-                        images[row][3].set_data(
-                            colorize_method(method.isel(time=row_index).values)
-                        )
-                        panel_values[row][3] = method.isel(time=row_index).values
-                        panel_extents[row][3] = reconstructed_extent
-                        missing_labels[row][3].set_visible(False)
-                        axes[row, 3].set_title(
-                            "Pixel reconstruction method", y=1.02
-                        )
+                    if interpolated_lr is not None:
+                        lr_dates = interpolated_lr.time.values.astype("datetime64[D]")
+                        lr_match = np.flatnonzero(lr_dates == np.datetime64(date_iso))
                     else:
-                        images[row][3].set_data(colorize_method(blank))
+                        lr_match = np.array([], dtype=int)
+                    if lr_match.size:
+                        lr_index = int(lr_match[0])
+                        lr_values = interpolated_lr.isel(time=lr_index).values
+                        lr_extent = pixel_extent(np.asarray(interpolated_lr.x.values))
+                        lr_y_extent = pixel_extent(np.asarray(interpolated_lr.y.values))
+                        lr_extent = (lr_extent[0], lr_extent[1], lr_y_extent[0], lr_y_extent[1])
+                        images[row][3].set_data(colorize(lr_values))
+                        images[row][3].set_extent(lr_extent)
+                        panel_values[row][3] = lr_values
+                        panel_extents[row][3] = lr_extent
+                        missing_labels[row][3].set_visible(False)
+                        axes[row, 3].set_title("Interpolated low-resolution SCF", y=1.02)
+                    else:
+                        images[row][3].set_data(colorize(blank))
+                        images[row][3].set_extent(reconstructed_extent)
                         panel_values[row][3] = blank
                         panel_extents[row][3] = reconstructed_extent
-                        missing_labels[row][3].set_text("No method map")
+                        missing_labels[row][3].set_text("No interpolated LR map")
                         missing_labels[row][3].set_visible(True)
-                        axes[row, 3].set_title(
-                            "Pixel reconstruction method", y=1.02
-                        )
+                        axes[row, 3].set_title("Interpolated low-resolution SCF", y=1.02)
                 else:
                     for panel in (0, 3):
-                        images[row][panel].set_data(
-                            colorize_method(blank) if panel == 3 else colorize(blank)
-                        )
+                        images[row][panel].set_data(colorize(blank))
                         panel_values[row][panel] = blank
                         panel_extents[row][panel] = reconstructed_extent
                         missing_labels[row][panel].set_text("Date unavailable")
@@ -988,8 +955,9 @@ def main() -> None:
                     row, 2, hr_paths, "High-resolution SCF", hr_sensor
                 )
                 for panel in range(4):
-                    axes[row, panel].set_xlim(reconstructed_extent[:2])
-                    axes[row, panel].set_ylim(reconstructed_extent[2:])
+                    panel_extent = panel_extents[row][panel]
+                    axes[row, panel].set_xlim(panel_extent[:2])
+                    axes[row, panel].set_ylim(panel_extent[2:])
             figure.suptitle(
                 f"Daily SCA comparison — {date_iso}  "
                 f"(day {index + 1}/{sca.sizes['time']})",
@@ -1053,7 +1021,7 @@ def main() -> None:
                 "Reconstructed daily SCA",
                 "Low-resolution SCF",
                 "High-resolution SCF",
-                "Reconstruction method",
+                "Interpolated low-resolution SCF",
             )
             pixel_info.set_text(
                 f"{row_names[row]} — {panel_names[panel]} — "
@@ -1083,6 +1051,8 @@ def main() -> None:
     finally:
         for dataset in datasets:
             dataset.close()
+        if interpolated_lr_dataset is not None:
+            interpolated_lr_dataset.close()
 
 
 if __name__ == "__main__":

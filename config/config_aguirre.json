@@ -1,0 +1,19 @@
+{
+  "catchment": "Aguirre",
+  "hy_xxxx": "hy2021",
+  "emisphere": "South",
+  "HR_directories": {
+    "Sentinel2": "/mnt/CEPH_PROJECTS/SNOWCOP/Dataset_eotraining/Sentinel2",
+    "Landsat8": null,
+    "Landsat9": null
+  },
+  "HR_pattern": "*/*_SnowFLAKES.tif",
+  "LR_directory": "/mnt/CEPH_PROJECTS/SNOWCOP/Dataset_eotraining/MOD10A1",
+  "outfld": "/mnt/CEPH_PROJECTS/SNOWCOP/Dataset_eotraining/daillySCA",
+  "DEM_path": "/mnt/CEPH_PROJECTS/SNOWCOP/Dataset_eotraining/Sentinel2/01_TEST_auxiliary_folder/DEM.tif",
+  "pixel_ratio": 25,
+  "outformat": "nc",
+  "exclude_LR": false,
+  "gapfilling_flag": true,
+  "downscaling_flag": true
+}
