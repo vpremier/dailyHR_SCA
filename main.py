@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Clean LR SCF interpolation experiment (no historical block or GAM)."""
+"""Interpolate LR SCF with historical templates and reconstruct HR SCA with GAM."""
 
 import argparse
 import os
@@ -14,6 +14,7 @@ from loading import (
 )
 from gam import run_gam
 from downscaling import get_cp_scf
+from dask_runtime import gateway_joblib_backend
 from historical_scf_bounds import aggregate_hr_stack_to_scf
 from sca_constrained_reconstruction import lr_cell_weights_from_mask
 from scf_interpolation import interpolate_lr_scf
@@ -91,8 +92,36 @@ def _save_sca_comparison_plot(df, path):
     return True
 
 
-def run_scf_interpolation(config_path="config/config_aguirre.json", save=True):
+def run_scf_interpolation(config_path="config/config_aguirre.json", save=True,
+                          use_dask_gateway=None, dask_workers=None,
+                          dask_gateway_address=None):
     config = load_config(config_path)
+    gateway_config = config.get("dask_gateway", {})
+    if not isinstance(gateway_config, dict):
+        raise ValueError("dask_gateway configuration must be an object")
+    gateway_enabled = (
+        gateway_config.get("enabled", False)
+        if use_dask_gateway is None else use_dask_gateway
+    )
+    workers = (
+        gateway_config.get("workers", 4)
+        if dask_workers is None else dask_workers
+    )
+    gateway_address = (
+        gateway_config.get("address")
+        if dask_gateway_address is None else dask_gateway_address
+    )
+    cluster_options = gateway_config.get("cluster_options", {})
+    with gateway_joblib_backend(
+        enabled=gateway_enabled,
+        workers=workers,
+        address=gateway_address,
+        cluster_options=cluster_options,
+    ):
+        return _run_scf_interpolation(config, save=save)
+
+
+def _run_scf_interpolation(config, save=True):
     os.makedirs(config["outfld"], exist_ok=True)
     date_start, date_end, season = _season_dates(config)
     hr_pattern = config.get("HR_pattern", "*/*_SnowFLAKES.tif")
@@ -127,17 +156,19 @@ def run_scf_interpolation(config_path="config/config_aguirre.json", save=True):
     indices_hr = get_mask_indices(mask, info, None, resType="HR", pixel_ratio=pixel_ratio)
     indices_lr = get_mask_indices(mask, info, None, resType="LR", pixel_ratio=pixel_ratio)
     codes = [200, 205, 210, 215, 255, 254]
+    parallel_jobs = config.get("parallel_jobs", 8)
     stack_hr, df = load_3Dstack(
         df, mask, indices_hr, resType="HR", codes=codes, binary=True,
         snow_thres=config.get("snow_thres", 15), compute_stats=True,
+        N_proc=parallel_jobs,
     )
     original_hr_valid = _valid(stack_hr)
-    # The historical archive is used only to train GAM and to provide its
-    # usual variability/conditional-probability features. No historical block
-    # reconstruction is performed.
+    # The historical archive supplies SCF templates, GAM training data, and
+    # variability/conditional-probability features.
     stack_hr_history, df_history = load_3Dstack(
         df_history, mask, indices_hr, resType="HR", codes=codes, binary=True,
         snow_thres=config.get("snow_thres", 15), compute_stats=True,
+        N_proc=parallel_jobs,
     )
     historical_scf = aggregate_hr_stack_to_scf(
         stack_hr_history, pixel_ratio=pixel_ratio,
@@ -146,24 +177,19 @@ def run_scf_interpolation(config_path="config/config_aguirre.json", save=True):
     stack_scf, df = load_3Dstack(
         df, mask_lr, indices_lr, resType="LR", codes=codes,
         cloud_thres=config.get("cloud_threshold", 95), compute_stats=True,
+        N_proc=parallel_jobs,
     )
     i0_lr, iend_lr, j0_lr, jend_lr = indices_lr
     analysis_mask_lr = np.asarray(
         mask_lr[j0_lr:jend_lr + 1, i0_lr:iend_lr + 1], dtype=bool
     )
 
-    hr_current_scf = aggregate_hr_stack_to_scf(
-        stack_hr, pixel_ratio=pixel_ratio,
-        nv_thres=config.get("nv_thres", 40),
-    )
-    direct_anchor = ((_valid(stack_scf) | _valid(hr_current_scf)))
     weights = lr_cell_weights_from_mask(
         mask, pixel_ratio, target_shape=stack_scf.shape[:2]
     )
     result, diagnostics = interpolate_lr_scf(
         stack_scf, df.index.values, historical_scf, df_history.index.values,
         mask_lr=analysis_mask_lr, cell_weights=weights,
-        # anchor_observation_mask=direct_anchor,
         stack_hr=stack_hr, pixel_ratio=pixel_ratio,
         nv_thres=config.get("nv_thres", 40),
         max_window_days=config.get("pixelwise_window_days", 5),
@@ -179,22 +205,24 @@ def run_scf_interpolation(config_path="config/config_aguirre.json", save=True):
         "pixel_ratio": pixel_ratio, "nv_thres": config.get("nv_thres", 40),
         "scf_min": False, "scf_max": False,
     }
-    cp_scf, occur_scf, scf_range = get_cp_scf(
+    cp_scf, _, scf_range = get_cp_scf(
         df_history, mask, info, indices_hr, delta, epsilon,
         codes=[205, 210, 255, 254],
         snow_thres=config.get("snow_thres", 15), params_scf=params_scf,
-        outfld=config["outfld"], save=False, N_proc=-1,
+        outfld=config["outfld"], save=False, N_proc=parallel_jobs,
+        stack_HR=stack_hr_history, stack_HR_scf=historical_scf,
     )
     params_sca = {
         "pixel_ratio": (info["X_Y_raster_size"][1], info["X_Y_raster_size"][0]),
         "nv_thres": info["X_Y_raster_size"][0] * info["X_Y_raster_size"][1],
         "scf_min": False, "scf_max": False,
     }
-    cp_sca, occur_sca, sca_range = get_cp_scf(
+    cp_sca, _, sca_range = get_cp_scf(
         df_history, mask, info, indices_hr, delta, epsilon,
         codes=[205, 210, 255, 254],
         snow_thres=config.get("snow_thres", 15), params_scf=params_sca,
-        outfld=config["outfld"], save=False, N_proc=-1,
+        outfld=config["outfld"], save=False, N_proc=parallel_jobs,
+        stack_HR=stack_hr_history,
     )
     features = [
         "SCA", "elevation", "slope", "N_S_aspect", "E_W_aspect",
@@ -204,14 +232,15 @@ def run_scf_interpolation(config_path="config/config_aguirre.json", save=True):
     terms = l(0) + s(1) + s(2) + s(3) + s(4) + s(5) + s(6) + l(7) + l(8)
     gam_csv = os.path.join(config["outfld"], "training_set.csv")
     gam_pickle = os.path.join(config["outfld"], "gam_terms.pickle")
-    gam_hr, gam_scf, df = run_gam(
+    gam_hr, _, df = run_gam(
         gam_csv, gam_pickle, features, terms, df, df_history, result,
         stack_hr, stack_hr_history, scf_range, cp_scf, mask, indices_hr,
         dem_path, nsamples=config.get("gam_nsamples", 10),
         pixel_ratio=pixel_ratio, nv_thres=config.get("nv_thres", 40),
         codes=codes, nclusters=config.get("gam_nclusters", 5),
         lam_par={"lam_min": 1e-2, "lam_max": 1e4, "n": 100},
-        cloud_thres_train=config.get("gam_cloud_threshold", 20), N_proc=5,
+        cloud_thres_train=config.get("gam_cloud_threshold", 2),
+        N_proc=parallel_jobs,
         ow=False, CP_sca_dic=cp_sca, sca_range_dic=sca_range,
     )
     provenance = np.zeros(gam_hr.shape, dtype=np.uint8)
@@ -252,7 +281,25 @@ def _valid(values):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", default="config/config_aguirre.json")
+    parser.add_argument("--config", default="config/config_snowcop.json")
     parser.add_argument("--no-save", action="store_true")
+    parser.add_argument(
+        "--dask-gateway", action="store_true", default=None,
+        help="run Joblib parallel sections on the configured Dask Gateway",
+    )
+    parser.add_argument(
+        "--dask-workers", type=int,
+        help="number of Gateway workers to request (default: config or 4)",
+    )
+    parser.add_argument(
+        "--dask-gateway-address",
+        help="Gateway API address (default: config or site Dask settings)",
+    )
     args = parser.parse_args()
-    run_scf_interpolation(args.config, save=not args.no_save)
+    run_scf_interpolation(
+        args.config,
+        save=not args.no_save,
+        use_dask_gateway=args.dask_gateway,
+        dask_workers=args.dask_workers,
+        dask_gateway_address=args.dask_gateway_address,
+    )

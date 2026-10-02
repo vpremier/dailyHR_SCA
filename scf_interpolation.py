@@ -6,7 +6,6 @@ from historical_scf_bounds import aggregate_hr_stack_to_scf
 from sca_constrained_reconstruction import (
     _calibrate_missing,
     _weighted_mean,
-    lr_cell_weights_from_mask,
 )
 
 

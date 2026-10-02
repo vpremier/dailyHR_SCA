@@ -1,18 +1,19 @@
 {
-  "catchment": "Area06",
-  "hy_xxxx": "hy2021",
+  "catchment": "Maipo",
+  "hy_xxxx": "hy1314",
   "emisphere": "South",
   "HR_directories": {
-    "Sentinel2": "/mnt/CEPH_PROJECTS/SNOWCOP/Paloma/Area06/S2-new",
-    "Landsat8": "/mnt/CEPH_PROJECTS/SNOWCOP/Paloma/Area06/Landsat/L1-LC08-new",
-    "Landsat9": "/mnt/CEPH_PROJECTS/SNOWCOP/Paloma/Area06/Landsat/L1-LC09-new",
-    "Landsat7": "/mnt/CEPH_PROJECTS/SNOWCOP/Paloma/Area06/Landsat/L1-LE07-new"
+    "Sentinel2": "/mnt/CEPH_PROJECTS/SNOWCOP/SWE_processing/Maipo/SnowFLAKES/Sentinel-2",
+    "Landsat8": "/mnt/CEPH_PROJECTS/SNOWCOP/SWE_processing/Maipo/SnowFLAKES/Landsat/Landsat-8",
+    "Landsat9": "/mnt/CEPH_PROJECTS/SNOWCOP/SWE_processing/Maipo/SnowFLAKES/Landsat/Landsat-9",
+    "Landsat7": "/mnt/CEPH_PROJECTS/SNOWCOP/SWE_processing/Maipo/SnowFLAKES/Landsat/Landsat-7"
   },
   "HR_pattern": "*/*_SnowFLAKES.tif",
-  "LR_directory": "/mnt/CEPH_PROJECTS/SNOWCOP/Paloma/Area06/MOD10A1",
-  "outfld": "/mnt/CEPH_PROJECTS/SNOWCOP/Paloma/Area06/daily_new",
-  "DEM_path": "/mnt/CEPH_PROJECTS/SNOWCOP/Paloma/Area06/S2-new/01_TEST_auxiliary_folder/DEM.tif",
+  "LR_directory": "/mnt/CEPH_PROJECTS/SNOWCOP/SWE_processing/Maipo/MOD10A1",
+  "outfld": "/mnt/CEPH_PROJECTS/SNOWCOP/SWE_processing/Maipo/DAILY",
+  "DEM_path": "/mnt/CEPH_PROJECTS/SNOWCOP/SWE_processing/Maipo/SnowFLAKES/Sentinel-2/01_TEST_auxiliary_folder/DEM.tif",
   "pixel_ratio": 10,
+  "snow_thres":20,
   "outformat": "nc",
   "exclude_LR": false,
   "gapfilling_flag": true,

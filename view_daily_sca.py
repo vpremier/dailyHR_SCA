@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare daily SCA reconstructions with raw LR/HR inputs and provenance."""
+"""Compare daily SCA reconstructions with raw LR/HR inputs and interpolated SCF."""
 
 from __future__ import annotations
 

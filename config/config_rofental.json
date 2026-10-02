@@ -16,6 +16,13 @@
   "exclude_LR": false,
   "gapfilling_flag": true,
   "downscaling_flag": true,
+  "dask_gateway": {
+    "enabled": false,
+    "address": "http://10.8.244.185:30080",
+    "workers": 2,
+    "cluster_options": {}
+  },
+  "parallel_jobs": -1,
   "event_driven_interpolation": {
     "enabled": false,
     "model_output": "/mnt/CEPH_PROJECTS/FRAM3S/Kathi/DA_outputs/rofental/2020-2024/oA_rofental_2020-2024.nc",

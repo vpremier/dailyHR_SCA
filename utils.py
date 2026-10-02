@@ -647,40 +647,6 @@ def normalized_difference(img_path_1, img_path_2, indices):
 
 
 
-def get_LR_dem(dem, pixel_ratio=20):
-    
-    # rows and columns of the new mask
-    nrows = int(np.shape(dem)[0]/pixel_ratio)
-    ncols = int(np.shape(dem)[1]/pixel_ratio)
-    
-    #initialize array
-    dem_LR = np.zeros(shape=(nrows, ncols))
-    
-    # iterate over rows
-    y_j = 0
-    x_i = 0
-    for j in range(0, nrows):                                    
-        # reset column counter
-        x_i = 0             
-        # iterate over columns
-        for i in range(0, ncols):
-
-            # read the slice of the scene matching the current
-            # estimator pixel
-            dem_LR[j, i] = np.nanmean(dem[y_j:y_j + pixel_ratio,x_i: x_i + pixel_ratio])
-
-            # advance column counter by number of high resolution pixels
-            # contained in one low resoution pixels
-            x_i += pixel_ratio
-        
-        # advance row counter by number of high resolution pixels
-        # contained in one low resoution pixels
-        y_j += pixel_ratio
-                
-    return dem_LR
-
-
-
 def get_CP(SCFMap, scf_range_dic, CP_scf_dic, pixel_ratio=20):
     """
     Computes the conditional probability (CP) map based on the Snow Cover Fraction (SCF) map
@@ -728,60 +694,6 @@ def get_CP(SCFMap, scf_range_dic, CP_scf_dic, pixel_ratio=20):
 
     return cpMap
 
-
-
-
-
-def interpolate_scf(stack_SCF, stack_SCF_min, stack_SCF_max, df,
-                    return_interpolation_mask=False):
-    """Fill missing coarse SCF through time.
-
-    The optional mask identifies only cells that changed from missing (205 or
-    NaN) to a valid 0--100 value in this exact interpolation operation.
-    """
-    # convert to xarray to perform the linear interpolation
-    SCF = xr.DataArray(stack_SCF, dims=('x', 'y','time'), 
-                       coords={'time': df.index})
-    SCF = SCF.where(SCF!=205)
-    SCF_interp = SCF.interpolate_na(dim='time',method='linear')
-    
-    del SCF
-    
-    SCF_min = xr.DataArray(stack_SCF_min, dims=('x', 'y','time'), 
-                           coords={'time': df.index})
-    SCF_min = SCF_min.where(SCF_min!=205)
-    SCF_min_interp = SCF_min.interpolate_na(dim='time',method='linear')
-    
-    del SCF_min
-    
-    SCF_max = xr.DataArray(stack_SCF_max, dims=('x', 'y','time'), 
-                           coords={'time': df.index})
-    SCF_max = SCF_max.where(SCF_max!=205)
-    SCF_max_interp = SCF_max.interpolate_na(dim='time',method='linear')
-    
-    del SCF_max
-    
-    SCF_interp = np.asarray(SCF_interp, dtype=np.float32)
-    SCF_min_interp = np.asarray(SCF_min_interp, dtype=np.float32)
-    SCF_max_interp = np.asarray(SCF_max_interp, dtype=np.float32)
-
-    interpolation_mask = np.logical_and(
-        np.logical_or(~np.isfinite(stack_SCF), np.asarray(stack_SCF) == 205),
-        np.logical_and(SCF_interp >= 0, SCF_interp <= 100),
-    )
-    
-    valid_mask = np.logical_and(SCF_interp>=0,SCF_interp<=100)
-            
-    c_min = np.logical_and(np.less(SCF_interp,SCF_min_interp),valid_mask)  
-    c_max = np.logical_and(np.greater(SCF_interp,SCF_max_interp),valid_mask)
-    
-    SCF_interp[c_min] = SCF_min_interp[c_min]
-    SCF_interp[c_max] = SCF_max_interp[c_max]
-    
-    result = (SCF_interp, SCF_min_interp, SCF_max_interp)
-    if return_interpolation_mask:
-        return (*result, interpolation_mask)
-    return result
 
 
 

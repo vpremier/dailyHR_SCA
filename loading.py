@@ -21,14 +21,6 @@ from collections.abc import Mapping
 from utils import *
 
 
-def handle_duplicates(df, col_name):
-    """Handles duplicate indices in a DataFrame by adding suffixes to column names."""
-    dupl_counts = df.groupby(df.index).cumcount().add(1)
-    df = df.set_index([df.index, dupl_counts]).unstack(fill_value='M').sort_index(axis=1, level=1)
-    df.columns = [f"{col_name}{i}" for i in range(1, len(df.columns) + 1)]
-    return df
-
-
 def discover_files(directory, pattern):
     """Return sorted files matching ``pattern`` below ``directory``.
 

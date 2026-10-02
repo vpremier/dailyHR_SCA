@@ -112,8 +112,9 @@ def cp_scf(stack_HR, stack_HR_scf, scf_1, scf_2, pixel_ratio = 20):
   
 
 
-def get_cp_scf(df, mask, info, indices, delta, epsilon, params_scf, snow_thres=0, 
-               codes=[205,210,255,254], outfld = None, save=False, N_proc=-1):
+def get_cp_scf(df, mask, info, indices, delta, epsilon, params_scf, snow_thres=0,
+               codes=[205,210,255,254], outfld=None, save=False, N_proc=-1,
+               stack_HR=None, stack_HR_scf=None):
     """
     Calculates the conditional probabilities (CP) for a series of HR dates, 
     along with the number of occurrences within specified SCF ranges.
@@ -144,7 +145,12 @@ def get_cp_scf(df, mask, info, indices, delta, epsilon, params_scf, snow_thres=0
     save : bool, optional (default=False)
         If True, saves the SCF variability (CP) and occurrence maps as GeoTIFF files.
     N_proc : int, optional (default=-1)
-        Number of parallel processes for computation. 
+        Number of parallel processes for computation.
+    stack_HR : np.ndarray, optional
+        Preloaded HR stack with dimensions ``(row, column, time)``. Supplying
+        it avoids reading the historical rasters again.
+    stack_HR_scf : np.ndarray, optional
+        Pre-aggregated stack matching ``params_scf``. Requires ``stack_HR``.
     shape : list or geometry-like object, optional
         Geometry used to limit the area of computation. If provided, only pixels inside the shape are considered.
 
@@ -167,22 +173,50 @@ def get_cp_scf(df, mask, info, indices, delta, epsilon, params_scf, snow_thres=0
     i0, iend, j0, jend = indices
     info_new = get_new_info(mask, info, indices)
     
-    # load the dataset
-    with tqdm_joblib(tqdm(desc="Processing dates", total=len(df))):
-        results = Parallel(n_jobs=N_proc)(
-            delayed(load_date)(
-                df, i, mask, indices, codes=codes, resType='HR', binary=True, 
-                snow_thres=snow_thres, aggregate=True, params_scf=params_scf
-            ) for i in range(len(df))
-        )
-    
-    stack_HR, stack_HR_scf = zip(*results)  # Unpack snowMap and scfMaps
-    stack_HR = np.stack(stack_HR, axis=0)
-    stack_HR_scf = np.stack(stack_HR_scf, axis=0)
+    if stack_HR_scf is not None and stack_HR is None:
+        raise ValueError("stack_HR_scf requires stack_HR")
 
-    # create the stack   
-    stack_HR = np.moveaxis(np.array(stack_HR),0,-1)
-    stack_HR_scf = np.moveaxis(np.array(stack_HR_scf),0,-1)
+    if stack_HR is None:
+        # Load and aggregate each date in parallel when no cached stack exists.
+        with tqdm_joblib(tqdm(desc="Processing dates", total=len(df))):
+            results = Parallel(n_jobs=N_proc)(
+                delayed(load_date)(
+                    df, i, mask, indices, codes=codes, resType='HR', binary=True,
+                    snow_thres=snow_thres, aggregate=True,
+                    params_scf=params_scf
+                ) for i in range(len(df))
+            )
+
+        stack_HR, stack_HR_scf = zip(*results)
+        stack_HR = np.moveaxis(np.stack(stack_HR, axis=0), 0, -1)
+        stack_HR_scf = np.moveaxis(np.stack(stack_HR_scf, axis=0), 0, -1)
+    else:
+        stack_HR = np.asarray(stack_HR)
+        if stack_HR.ndim != 3 or stack_HR.shape[2] != len(df):
+            raise ValueError(
+                "stack_HR must have dimensions (row, column, time) and "
+                "match the dataframe length"
+            )
+        if stack_HR_scf is None:
+            with tqdm_joblib(tqdm(desc="Aggregating dates", total=len(df))):
+                aggregated = Parallel(n_jobs=N_proc)(
+                    delayed(scf)(
+                        stack_HR[:, :, i],
+                        pixel_ratio=params_scf['pixel_ratio'],
+                        codes=codes,
+                        nv_thres=params_scf['nv_thres'],
+                        scf_min=params_scf['scf_min'],
+                        scf_max=params_scf['scf_max'],
+                    ) for i in range(len(df))
+                )
+            stack_HR_scf = np.moveaxis(np.stack(aggregated, axis=0), 0, -1)
+        else:
+            stack_HR_scf = np.asarray(stack_HR_scf)
+            if stack_HR_scf.ndim != 3 or stack_HR_scf.shape[2] != len(df):
+                raise ValueError(
+                    "stack_HR_scf must have dimensions (row, column, time) "
+                    "and match the dataframe length"
+                )
         
   
     # get a dictionary with the SCF ranges for which you want to compute
