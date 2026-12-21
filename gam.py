@@ -550,6 +550,11 @@ def run_gam(csv_path, pickle_path, features, terms, df, df_HR_complete,
         mask[j0:jend+1, i0:iend+1], pixel_ratio=pixel_ratio,
         nv_thres=nv_thres if mask_nv_thres is None else mask_nv_thres,
     )
+    use_basin_sca = 'SCA' in features or 'CP_sca' in features
+    if use_basin_sca:
+        basin_sca = [
+            estimate_sca_from_scf(stack_SCF[:, :, i], mask_LR) for i in range(len(df))
+        ]
     dic_features = load_GMfeatures(features, dem_path, indices)
     
     
@@ -695,8 +700,8 @@ def run_gam(csv_path, pickle_path, features, terms, df, df_HR_complete,
             for feature, values in temporal_label_values.items():
                 test_dic[feature] = values
                 
-            if 'SCA' in features or 'CP_sca' in features:
-                sca = estimate_sca_from_scf(SCFMap, mask_LR)
+            if use_basin_sca:
+                sca = basin_sca[i]
 
             if 'SCA' in features:
                 test_dic['SCA'] = sca
@@ -764,6 +769,8 @@ def run_gam(csv_path, pickle_path, features, terms, df, df_HR_complete,
     df['Cloud final'] = np.array(cloud_perc)
     df['SCA LR final'] = np.array(sca_LR)
     df['Cloud LR final'] = np.array(cloud_perc_LR)
+    if use_basin_sca:
+        df['SCA_for_CP_sca'] = basin_sca
     
     
     #clear memory

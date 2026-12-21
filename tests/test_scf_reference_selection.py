@@ -128,6 +128,47 @@ class ReferenceSelectionTests(unittest.TestCase):
         self.assertEqual(diagnostics['analogue_indices'][0], 1)
         self.assertEqual(diagnostics['analogue_spatial_errors'][0], 25)
 
+    def test_hr_agreement_mean_preserves_values_without_basin_calibration(self):
+        source = np.array([[[10], [0], [42], [100], [205]]], dtype=np.float32)
+        history = np.array([[
+            [90, 90, 95, 45], [80, 80, 205, 80], [25, 25, 205, 205],
+            [17, 17, 17, 17], [25, 25, 205, 205],
+        ]], dtype=np.float32)
+        target_labels = np.array([100, 0, 100, 0, 100, 205, 205, 205, 205, 205])
+        target_hr = target_labels[None, :, None]
+        history_hr = np.array([
+            [100, 0, 100, 0, 100, 0, 0, 0, 0, 0],
+            [100, 0, 100, 0, 100, 0, 0, 205, 205, 205],  # 30% missing
+            [100, 0, 100, 0, 100, 0, 0, 0, 205, 205],    # 20% missing
+            [100, 0, 100, 0, 0, 0, 0, 0, 0, 0],
+        ]).T[None, :, :]
+        output, _, diagnostics = reconstruct_from_lr_scf(
+            source, ['2020-01-01'], history,
+            ['2020-01-01', '2019-01-01', '2019-01-02', '2019-01-03'],
+            target_stack_hr=target_hr, historical_stack_hr=history_hr,
+            hr_mean_max_cloud_fraction=0.2, same_day_scf=source, top_k=2,
+            hr_bounds=(np.zeros_like(source), np.array([[[65], [100], [35], [100], [100]]])),
+            preserve_mask=np.array([[[False], [False], [False], [True], [False]]]),
+        )
+        np.testing.assert_array_equal(diagnostics['analogue_members'], [[2, 3]])
+        self.assertTrue(diagnostics['analogue_hr_mean_used'][0])
+        np.testing.assert_array_equal(output[0, :, 0], [65, 80, 35, 100, np.nan])
+
+    def test_hr_agreement_mean_falls_back_to_basin_target_on_no_hr_day(self):
+        source = np.array([[[25], [25]]], dtype=np.float32)
+        history = np.array([[[0], [100]]], dtype=np.float32)
+        output, _, diagnostics = reconstruct_from_lr_scf(
+            source, ['2020-01-01'], history, ['2019-01-01'],
+            target_stack_hr=np.full((1, 2, 1), 205),
+            historical_stack_hr=np.array([[[0], [100]]]),
+            hr_mean_max_cloud_fraction=0.2, same_day_scf=source,
+        )
+        self.assertFalse(diagnostics['analogue_hr_mean_used'][0])
+        expected, _, _ = reconstruct_from_lr_scf(
+            source, ['2020-01-01'], history, ['2019-01-01'],
+        )
+        np.testing.assert_array_equal(output, expected)
+
     def test_validates_new_parameters(self):
         for kwargs in (
             {'spatial_weight': -0.1}, {'spatial_weight': np.nan},

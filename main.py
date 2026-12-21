@@ -95,8 +95,10 @@ def _save_sca_comparison_plot(df, path):
 
 def run_scf_interpolation(config_path="config/config_aguirre.json", save=True,
                           use_dask_gateway=None, dask_workers=None,
-                          dask_gateway_address=None):
+                          dask_gateway_address=None, season_override=None):
     config = load_config(config_path)
+    if season_override is not None:
+        config["hy_xxxx"] = season_override
     gateway_config = config.get("dask_gateway", {})
     if not isinstance(gateway_config, dict):
         raise ValueError("dask_gateway configuration must be an object")
@@ -208,6 +210,7 @@ def _run_scf_interpolation(config, save=True):
     weights = lr_cell_weights_from_mask(
         analysis_mask_hr, pixel_ratio, target_shape=stack_scf.shape[:2]
     )
+    hr_mean_cloud_fraction = config.get("template_hr_mean_max_cloud_fraction")
     result, diagnostics = interpolate_lr_scf(
         stack_scf, df.index.values, historical_scf, df_history.index.values,
         mask_lr=analysis_mask_lr, cell_weights=weights,
@@ -222,7 +225,13 @@ def _run_scf_interpolation(config, save=True):
         template_spatial_weight=config.get("template_spatial_weight", 0),
         template_min_overlap_fraction=config.get("template_min_overlap_fraction", 0.5),
         historical_stack_hr=(
-            stack_hr_history if config.get("template_hr_pattern_matching", False) else None
+            stack_hr_history
+            if hr_mean_cloud_fraction is not None or config.get("template_hr_pattern_matching", False)
+            else None
+        ),
+        hr_mean_max_cloud_fraction=hr_mean_cloud_fraction,
+        hr_max_disagreement_percent=config.get(
+            "template_hr_max_disagreement_percent", 10.0
         ),
     )
     scf_interp_result = result.copy()
@@ -316,6 +325,10 @@ def _valid(values):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="config/config_maipo.json")
+    parser.add_argument(
+        "--season",
+        help="hydrological season override, for example hy1516",
+    )
     parser.add_argument("--no-save", action="store_true")
     parser.add_argument(
         "--dask-gateway", action="store_true", default=None,
@@ -336,4 +349,5 @@ if __name__ == "__main__":
         use_dask_gateway=args.dask_gateway,
         dask_workers=args.dask_workers,
         dask_gateway_address=args.dask_gateway_address,
+        season_override=args.season,
     )

@@ -3,6 +3,8 @@
 
 import argparse
 from base64 import b64encode
+from io import BytesIO
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -172,49 +174,57 @@ def render_animation(cube, table, output, catchment, season, fps, debug=None):
         spine.set_visible(False)
 
     html_player = output.suffix.lower() == ".html"
-    if html_player:
-        writer = FFMpegWriter(
-            fps=fps, codec="libvpx-vp9",
-            extra_args=["-pix_fmt", "yuv420p", "-b:v", "0", "-crf", "32",
-                        "-deadline", "good", "-cpu-used", "6", "-row-mt", "1", "-threads", "4"],
-        )
-    else:
-        writer = FFMpegWriter(fps=fps, codec="libx264",
-                              extra_args=["-pix_fmt", "yuv420p", "-movflags", "+faststart"])
     output.parent.mkdir(parents=True, exist_ok=True)
+
+    def update_frame(day, frame, index, feature_maps):
+        date_text.set_text(day.strftime("%d %b %Y"))
+        images[0].set_data(frame)
+        show_source(images[1], statuses[1], hr_paths[index], extent,
+                    infer_hr_label(hr_paths[index]) if hr_paths[index] else "")
+        show_source(images[2], statuses[2], lr_paths[index], extent, lr_labels[index])
+        for image, values in zip(images[3:], feature_maps, strict=True):
+            image.set_data(values)
+        if debug is not None:
+            statuses[4].set_text(f"Basin SCA input {cp_sca_input[index]:.2f}%")
+        marker.set_xdata([day, day])
+        point.set_data([day], [sca[index]])
+
+    features = []
+    if debug is not None:
+        features = [daily_maps(debug[name].transpose("time", "y", "x"))
+                    for name in ("CP", "CP_sca")]
+        cp_sca_input = debug["SCA_for_CP_sca"].values
+    frames = zip(dates, daily_maps(cube), *features, strict=True)
+    progress = tqdm(frames, total=len(dates), desc="Rendering daily maps", unit="day")
     try:
-        with TemporaryDirectory(dir=output.parent) as temp_dir:
-            temp_output = Path(temp_dir) / output.name
-            video = temp_output.with_suffix(".webm") if html_player else temp_output
-            features = []
-            if debug is not None:
-                features = [daily_maps(debug[name].transpose("time", "y", "x"))
-                            for name in ("CP", "CP_sca")]
-                cp_sca_input = debug["SCA_for_CP_sca"].values
-            with writer.saving(fig, str(video), dpi=100):
-                frames = zip(dates, daily_maps(cube), *features, strict=True)
-                progress = tqdm(frames, total=len(dates), desc="Rendering daily maps", unit="day")
-                for i, (day, frame, *feature_maps) in enumerate(progress):
-                    date_text.set_text(day.strftime("%d %b %Y"))
-                    images[0].set_data(frame)
-                    show_source(images[1], statuses[1], hr_paths[i], extent,
-                                infer_hr_label(hr_paths[i]) if hr_paths[i] else "")
-                    show_source(images[2], statuses[2], lr_paths[i], extent, lr_labels[i])
-                    for image, values in zip(images[3:], feature_maps, strict=True):
-                        image.set_data(values)
-                    if debug is not None:
-                        statuses[4].set_text(f"Basin SCA input {cp_sca_input[i]:.2f}%")
-                    marker.set_xdata([day, day])
-                    point.set_data([day], [sca[i]])
-                    writer.grab_frame()
-            if html_player:
-                template = Path(__file__).with_name("animation_player.html").read_text(encoding="utf-8")
-                payload = b64encode(video.read_bytes()).decode("ascii")
-                temp_output.write_text(
-                    template.replace("__VIDEO__", payload).replace("__FPS__", str(fps)),
-                    encoding="utf-8",
+        if html_player:
+            encoded_frames = []
+            for i, (day, frame, *feature_maps) in enumerate(progress):
+                update_frame(day, frame, i, feature_maps)
+                buffer = BytesIO()
+                fig.savefig(
+                    buffer, format="jpeg", dpi=70,
+                    pil_kwargs={"quality": 72, "optimize": True},
                 )
-            temp_output.replace(output)
+                encoded_frames.append(b64encode(buffer.getvalue()).decode("ascii"))
+            template = Path(__file__).with_name("animation_player.html").read_text(encoding="utf-8")
+            output.write_text(
+                template.replace("__FRAMES__", json.dumps(encoded_frames))
+                .replace("__FPS__", str(fps)),
+                encoding="utf-8",
+            )
+        else:
+            writer = FFMpegWriter(
+                fps=fps, codec="libx264",
+                extra_args=["-pix_fmt", "yuv420p", "-movflags", "+faststart"],
+            )
+            with TemporaryDirectory(dir=output.parent) as temp_dir:
+                temp_output = Path(temp_dir) / output.name
+                with writer.saving(fig, str(temp_output), dpi=100):
+                    for i, (day, frame, *feature_maps) in enumerate(progress):
+                        update_frame(day, frame, i, feature_maps)
+                        writer.grab_frame()
+                temp_output.replace(output)
     finally:
         plt.close(fig)
 
@@ -229,17 +239,16 @@ def main():
     args = parser.parse_args()
     if args.fps < 1:
         parser.error("--fps must be at least 1")
-    if not FFMpegWriter.isAvailable():
-        parser.error("ffmpeg is required and must be available on PATH")
-
     config = load_config(args.config)
     season = args.season or config["hy_xxxx"]
     catchment = config["catchment"]
     prefix = f"{catchment}_{season}"
     run_directory = Path(config["outfld"])
-    output = args.output or Path(f"{prefix}_animation.mp4")
+    output = args.output or run_directory / f"{prefix}_animation.html"
     if output.suffix.lower() not in {".mp4", ".html"}:
         parser.error("--output must end in .mp4 or .html")
+    if output.suffix.lower() == ".mp4" and not FFMpegWriter.isAvailable():
+        parser.error("ffmpeg is required and must be available on PATH for MP4 output")
     source = args.debug_netcdf or run_directory / f"{prefix}_SCA_GAM.nc"
     with xr.open_dataset(source) as dataset:
         ordered = dataset

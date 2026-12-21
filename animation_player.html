@@ -8,66 +8,76 @@
   body { margin: 0; background: #e7edf4; color: #16283e;
           font: 1rem system-ui, sans-serif; }
   main { max-width: 1440px; margin: auto; padding: 1rem; text-align: center; }
-  video { display: block; width: auto; max-width: 100%; max-height: 85vh;
-           margin: auto; border-radius: .5rem; background: #16283e; }
+  img { display: block; width: auto; max-width: 100%; max-height: 82vh;
+        margin: auto; border-radius: .5rem; background: #16283e; }
   .controls { display: flex; flex-wrap: wrap; align-items: center;
               justify-content: center; gap: .75rem; margin-top: 1rem; }
-  button, select { font: inherit; color: inherit; background: white;
+  button, select, input { font: inherit; color: inherit; background: white;
                    border: 1px solid #879bb0; border-radius: .4rem; padding: .5rem .75rem; }
-  button:enabled, select { cursor: pointer; }
-  button:disabled { opacity: .5; }
+  button, select, input { cursor: pointer; }
+  input[type="range"] { width: min(34rem, 80vw); padding: 0; }
 </style>
 </head>
 <body>
 <main>
-<video controls playsinline preload="metadata" aria-label="Daily snow cover animation">
-  <source type="video/webm" src="data:video/webm;base64,__VIDEO__">
-  Your browser cannot play the embedded WebM video.
-</video>
+<img id="frame" alt="Daily snow cover map and time series">
 <div class="controls">
+  <button type="button" id="previous">Previous day</button>
+  <button type="button" id="play">Play</button>
+  <button type="button" id="next">Next day</button>
+  <input id="day" type="range" min="0" max="0" value="0" aria-label="Day">
   <label for="speed">Playback speed</label>
   <select id="speed">
-    <option value="0.25" selected>Quarter speed</option>
-    <option value="0.5">Half speed</option>
+    <option value="0.25">Quarter speed</option>
+    <option value="0.5" selected>Half speed</option>
     <option value="1">Full speed</option>
   </select>
-  <button type="button" id="previous" disabled>Previous day</button>
-  <button type="button" id="next" disabled>Next day</button>
 </div>
 </main>
 <script>
-  const video = document.querySelector("video");
+  const frames = __FRAMES__;
+  const fps = __FPS__;
+  const image = document.querySelector("#frame");
+  const slider = document.querySelector("#day");
   const speed = document.querySelector("#speed");
-  const previous = document.querySelector("#previous");
-  const next = document.querySelector("#next");
-  const framesPerSecond = __FPS__;
+  const playButton = document.querySelector("#play");
+  let index = 0;
+  let timer = null;
 
-  function setSpeed() {
-    video.playbackRate = Number(speed.value);
+  slider.max = String(Math.max(0, frames.length - 1));
+  function showFrame(nextIndex) {
+    index = Math.max(0, Math.min(frames.length - 1, nextIndex));
+    image.src = "data:image/jpeg;base64," + frames[index];
+    slider.value = String(index);
+  }
+  function stop() {
+    if (timer !== null) clearInterval(timer);
+    timer = null;
+    playButton.textContent = "Play";
+  }
+  function play() {
+    stop();
+    if (index >= frames.length - 1) showFrame(0);
+    playButton.textContent = "Pause";
+    timer = setInterval(() => {
+      if (index >= frames.length - 1) {
+        stop();
+      } else {
+        showFrame(index + 1);
+      }
+    }, 1000 / (fps * Number(speed.value)));
   }
 
-  function enableControls() {
-    setSpeed();
-    previous.disabled = false;
-    next.disabled = false;
-  }
-
-  function stepDay(direction) {
-    video.pause();
-    const lastFrame = Math.round(video.duration * framesPerSecond) - 1;
-    const displayedFrame = Math.min(lastFrame, Math.floor(video.currentTime * framesPerSecond));
-    const target = Math.max(0, Math.min(lastFrame, displayedFrame + direction));
-    video.currentTime = (target + 0.5) / framesPerSecond;
-  }
-
-  speed.addEventListener("change", setSpeed);
-  previous.addEventListener("click", () => stepDay(-1));
-  next.addEventListener("click", () => stepDay(1));
-  if (video.readyState >= 1) {
-    enableControls();
-  } else {
-    video.addEventListener("loadedmetadata", enableControls, { once: true });
-  }
+  document.querySelector("#previous").addEventListener("click", () => {
+    stop(); showFrame(index - 1);
+  });
+  document.querySelector("#next").addEventListener("click", () => {
+    stop(); showFrame(index + 1);
+  });
+  playButton.addEventListener("click", () => timer === null ? play() : stop());
+  slider.addEventListener("input", () => { stop(); showFrame(Number(slider.value)); });
+  speed.addEventListener("change", () => { if (timer !== null) play(); });
+  showFrame(0);
 </script>
 </body>
 </html>

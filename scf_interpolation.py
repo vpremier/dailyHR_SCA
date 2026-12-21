@@ -13,14 +13,6 @@ def _valid(values):
     return np.isfinite(values) & (values >= 0) & (values <= 100)
 
 
-def correct_scf_with_hr(stack_scf, stack_hr, pixel_ratio=20, nv_thres=40):
-    """Replace LR SCF with same-date HR aggregation where HR is usable."""
-    hr_scf = aggregate_hr_stack_to_scf(
-        stack_hr, pixel_ratio=pixel_ratio, nv_thres=nv_thres
-    )
-    return _replace_scf_with_hr(stack_scf, hr_scf)
-
-
 def _replace_scf_with_hr(stack_scf, hr_scf):
     scf = np.asarray(stack_scf, dtype=np.float32).copy()
     available = _valid(hr_scf)
@@ -92,6 +84,8 @@ def interpolate_lr_scf(
     template_min_overlap_fraction=0.9,
     mask_hr=None,
     historical_stack_hr=None,
+    hr_mean_max_cloud_fraction=None,
+    hr_max_disagreement_percent=10.0,
 ):
     """Correct from HR, then fill gaps using historical HR-derived patterns.
 
@@ -132,6 +126,9 @@ def interpolate_lr_scf(
         target_stack_hr=stack_hr if historical_stack_hr is not None else None,
         historical_stack_hr=historical_stack_hr,
         mask_hr=mask_hr,
+        hr_mean_max_cloud_fraction=hr_mean_max_cloud_fraction,
+        same_day_scf=stack_scf,
+        hr_max_disagreement_percent=hr_max_disagreement_percent,
     )
     diagnostics["pixelwise_mask"] = pixelwise_mask
     diagnostics["template_mask"] = template_mask
@@ -163,6 +160,69 @@ def _rank_hr_patterns(target, history, candidates, mask, min_overlap_fraction):
     return sorted(matches, key=lambda match: match[1])
 
 
+def _pack_clear_hr_history(history, mask, max_cloud_fraction):
+    """Pack clear and snow labels for scenes meeting the basin HR coverage limit."""
+    basin_size = int(np.count_nonzero(~mask))
+    packed_size = (mask.size + 7) // 8
+    clear_bits = np.empty((history.shape[2], packed_size), dtype=np.uint8)
+    snow_bits = np.empty_like(clear_bits)
+    scene_indices = []
+    for i in range(history.shape[2]):
+        scene = history[:, :, i]
+        snow = (scene == 100) & ~mask
+        clear = snow | ((scene == 0) & ~mask)
+        clear_count = np.count_nonzero(clear)
+        if clear_count > 0 and basin_size - clear_count <= max_cloud_fraction * basin_size:
+            row = len(scene_indices)
+            clear_bits[row] = np.packbits(clear)
+            snow_bits[row] = np.packbits(snow)
+            scene_indices.append(i)
+    n = len(scene_indices)
+    return np.asarray(scene_indices, dtype=int), clear_bits[:n], snow_bits[:n]
+
+
+def _rank_clear_hr_history(
+    target, mask, packed, different_date, min_overlap_fraction,
+    max_disagreement_percent=10.0,
+):
+    """Compare every eligible scene without expanding the full archive on each day."""
+    snow = (target == 100) & ~mask
+    clear = snow | ((target == 0) & ~mask)
+    clear_count = int(np.count_nonzero(clear))
+    if clear_count == 0 or clear_count < 0.05 * np.count_nonzero(~mask):
+        return []
+    target_clear = np.packbits(clear)
+    target_snow = np.packbits(snow)
+    scenes, clear_bits, snow_bits = packed
+    rows = np.flatnonzero(different_date[scenes])
+    matches = []
+    for start in range(0, rows.size, 16):
+        batch = rows[start:start + 16]
+        shared = clear_bits[batch] & target_clear
+        shared_count = np.bitwise_count(shared).sum(axis=1)
+        eligible = (shared_count > 0) & (shared_count >= min_overlap_fraction * clear_count)
+        disagreement = np.bitwise_count(
+            (snow_bits[batch[eligible]] ^ target_snow) & shared[eligible]
+        ).sum(axis=1)
+        for row, count, total in zip(batch[eligible], disagreement, shared_count[eligible]):
+            matches.append((scenes[row], 100 * count / total, total / clear_count))
+    matches = [
+        match for match in matches
+        if match[1] <= max_disagreement_percent
+    ]
+    return sorted(matches, key=lambda match: (match[1], -match[2]))
+
+
+def _mean_reference_scf(templates, selected, mask_lr):
+    """Average each coarse cell over references with valid SCF there."""
+    values = templates[:, :, selected]
+    valid = _valid(values) & ~mask_lr[:, :, None]
+    mean = np.full(mask_lr.shape, np.nan, dtype=np.float32)
+    count = valid.sum(axis=2)
+    np.divide(np.sum(values, axis=2, where=valid), count, out=mean, where=count > 0)
+    return mean
+
+
 def reconstruct_from_lr_scf(
     stack_scf, dates, historical_scf=None, historical_dates=None, *,
     mask_lr=None, cell_weights=None, preserve_mask=None,
@@ -171,6 +231,8 @@ def reconstruct_from_lr_scf(
     spatial_weight=0.5, min_overlap_fraction=0.9,
     hr_bounds=None,
     target_stack_hr=None, historical_stack_hr=None, mask_hr=None,
+    hr_mean_max_cloud_fraction=None, same_day_scf=None,
+    hr_max_disagreement_percent=10.0,
 ):
     """Reconstruct non-HR pixels from SCA- and pattern-matched HR scenes.
 
@@ -190,6 +252,12 @@ def reconstruct_from_lr_scf(
     scenes by basin SCA and rank them by clear HR pixel agreement. If less
     than 5% of the target basin has clear HR or no candidate has sufficient
     HR overlap, keep the SCA ranking.
+    With ``hr_mean_max_cloud_fraction``, rank the full eligible HR archive
+    by clear-pixel disagreement. Only scenes at or below
+    ``hr_max_disagreement_percent`` are retained, and up to ``top_k`` are
+    averaged. Use the reference mean where supported and same-day MODIS where
+    needed, applying cell bounds without calibrating to a basin target. If no
+    scene meets the agreement threshold, use the basin-SCA fallback.
 
     Same-day observations also define a minimum basin SCA, treating missing
     cells as snow-free. This minimum is linearly interpolated between dates
@@ -252,6 +320,17 @@ def reconstruct_from_lr_scf(
         raise ValueError("spatial_weight must be in [0, 1]")
     if not 0 <= min_overlap_fraction <= 1:
         raise ValueError("min_overlap_fraction must be in [0, 1]")
+    if not 0 <= hr_max_disagreement_percent <= 100:
+        raise ValueError("hr_max_disagreement_percent must be in [0, 100]")
+    packed_history = None
+    if hr_mean_max_cloud_fraction is not None:
+        if not match_hr or same_day_scf is None or same_day_scf.shape != source.shape:
+            raise ValueError("HR reference means require paired HR stacks and same-day SCF")
+        if not 0 <= hr_mean_max_cloud_fraction <= 1:
+            raise ValueError("hr_mean_max_cloud_fraction must be in [0, 1]")
+        packed_history = _pack_clear_hr_history(
+            historical_stack_hr, mask_hr, hr_mean_max_cloud_fraction,
+        )
     if mask_lr is None:
         mask_lr = np.zeros((rows, cols), dtype=bool)
     else:
@@ -374,11 +453,42 @@ def reconstruct_from_lr_scf(
     analogue_members = np.full((ntime, top_k), -1, dtype=np.int32)
     analogue_selected_counts = np.zeros(ntime, dtype=np.int32)
     analogue_hr_pattern_used = np.zeros(ntime, dtype=bool)
+    analogue_hr_mean_used = np.zeros(ntime, dtype=bool)
     for t in range(ntime):
-        fill = ~preserve_mask[:, :, t] & ~mask_lr & np.isfinite(target_sca[t])
+        fill = ~preserve_mask[:, :, t] & ~mask_lr
         if not np.any(fill):
             continue
+        minimum, maximum = (None, None) if hr_bounds is None else (
+            hr_bounds[0][:, :, t], hr_bounds[1][:, :, t],
+        )
         sca_errors = np.abs(historical_sca - target_sca[t])
+        if packed_history is not None:
+            matches = _rank_clear_hr_history(
+                target_stack_hr[:, :, t], mask_hr, packed_history,
+                historical_days != days[t], min_overlap_fraction,
+                hr_max_disagreement_percent,
+            )
+            if matches:
+                selected = [match[0] for match in matches[:top_k]]
+                candidate, disagreement, overlap = matches[0]
+                template = _mean_reference_scf(templates, selected, mask_lr)
+                modis = same_day_scf[:, :, t]
+                values = np.where(_valid(template), template, np.where(_valid(modis), modis, np.nan))
+                if hr_bounds is not None:
+                    values = np.clip(values, minimum, maximum)
+                output[:, :, t][fill] = values[fill]
+                interpolation_mask[:, :, t] = fill & _valid(values)
+                analogue_hr_pattern_used[t] = analogue_hr_mean_used[t] = True
+                analogue_candidate_counts[t] = len(matches)
+                analogue_selected_counts[t] = len(selected)
+                analogue_members[t, :len(selected)] = selected
+                analogue_indices[t] = candidate
+                analogue_scores[t] = analogue_spatial_errors[t] = disagreement
+                analogue_sca_errors[t] = sca_errors[candidate]
+                analogue_overlap_fractions[t] = overlap
+                continue
+        if not np.isfinite(target_sca[t]):
+            continue
         candidate_pool = (
             usable_history
             & (historical_cloud_fraction <= max_cloud_fraction)
@@ -444,19 +554,7 @@ def reconstruct_from_lr_scf(
             candidate = int(selected[0])
             analogue_members[t, :selected.size] = selected
             analogue_selected_counts[t] = selected.size
-            selected_values = templates[:, :, selected]
-            selected_valid = _valid(selected_values) & ~mask_lr[:, :, None]
-            selected_sum = np.sum(
-                selected_values, axis=2, where=selected_valid, initial=0.0
-            )
-            selected_count = np.sum(selected_valid, axis=2)
-            template = np.full((rows, cols), np.nan, dtype=np.float32)
-            np.divide(
-                selected_sum,
-                selected_count,
-                out=template,
-                where=selected_count > 0,
-            )
+            template = _mean_reference_scf(templates, selected, mask_lr)
             analogue_indices[t] = candidate
             analogue_scores[t] = scores[candidate]
             analogue_sca_errors[t] = sca_errors[candidate]
@@ -469,9 +567,6 @@ def reconstruct_from_lr_scf(
             template = np.full((rows, cols), target_sca[t], dtype=np.float32)
         template_valid = _valid(template) & ~mask_lr
         template[~template_valid] = target_sca[t]
-        minimum, maximum = (None, None) if hr_bounds is None else (
-            hr_bounds[0][:, :, t], hr_bounds[1][:, :, t],
-        )
         calibrated = _calibrate_missing(
             template, fill, output[:, :, t], target_sca[t], weights,
             minimum_values=minimum, maximum_values=maximum,
@@ -507,5 +602,6 @@ def reconstruct_from_lr_scf(
         "analogue_members": analogue_members,
         "analogue_selected_counts": analogue_selected_counts,
         "analogue_hr_pattern_used": analogue_hr_pattern_used,
+        "analogue_hr_mean_used": analogue_hr_mean_used,
     }
     return output, interpolation_mask, diagnostics

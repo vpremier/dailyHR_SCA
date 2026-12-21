@@ -57,62 +57,75 @@ def cp_scf(stack_HR, stack_HR_scf, scf_1, scf_2, pixel_ratio = 20):
     ncols = np.shape(stack_HR_scf)[1]
     nrows = np.shape(stack_HR_scf)[0]
     
-    cp = np.ones(shape=(np.shape(stack_HR)[0], 
-                        np.shape(stack_HR)[1])) * 255
-    occurence = np.ones(shape=(nrows, ncols)) * 255
-    
-    
     if isinstance(pixel_ratio, int):
-        # number of columns and rows of the output aggregated array
-        pixel_ratio_x = pixel_ratio
-        pixel_ratio_y = pixel_ratio
+        pixel_ratio_y = pixel_ratio_x = pixel_ratio
     elif isinstance(pixel_ratio, tuple):
         pixel_ratio_y = pixel_ratio[0]
         pixel_ratio_x = pixel_ratio[1]
-        
-        
-    # iterate over rows
-    y_j = 0
-    x_i = 0
-    for j in range(0, nrows):                                    
-        # reset column counter
-        x_i = 0             
-        # iterate over columns
-        for i in range(0, ncols):
-            if scf_1 == 0:
-                condition = np.logical_and(stack_HR_scf[j, i,:] >= scf_1, 
-                               stack_HR_scf[j, i,:] <= scf_2)
+
+    ntime = stack_HR.shape[2]
+    cp = np.full(stack_HR.shape[:2], 255, dtype=np.float64)
+    occurence = np.full((nrows, ncols), 255, dtype=np.float64)
+    max_batch_values = 2_000_000
+    pixels_per_cell = pixel_ratio_y * pixel_ratio_x
+
+    for row in range(nrows):
+        y0, y1 = row * pixel_ratio_y, (row + 1) * pixel_ratio_y
+        if y1 > stack_HR.shape[0]:
+            raise ValueError("HR height must be divisible by pixel_ratio")
+        # Batch coarse cells while bounding the temporary cell x pixel x time
+        # arrays. Very large single cells use pixel batches below.
+        cells_per_batch = max(
+            1, min(ncols, max_batch_values // max(1, pixels_per_cell * ntime))
+        )
+        for col0 in range(0, ncols, cells_per_batch):
+            col1 = min(col0 + cells_per_batch, ncols)
+            x0, x1 = col0 * pixel_ratio_x, col1 * pixel_ratio_x
+            if x1 > stack_HR.shape[1]:
+                raise ValueError("HR width must be divisible by pixel_ratio")
+            scf_values = stack_HR_scf[row, col0:col1, :]
+            selected = (
+                (scf_values >= scf_1) if scf_1 == 0
+                else (scf_values > scf_1)
+            ) & (scf_values <= scf_2)
+            occurence[row, col0:col1] = selected.sum(axis=1)
+
+            if pixels_per_cell * ntime <= max_batch_values:
+                block = stack_HR[y0:y1, x0:x1, :].reshape(
+                    pixel_ratio_y, col1 - col0, pixel_ratio_x, ntime
+                ).transpose(1, 0, 2, 3).reshape(
+                    col1 - col0, pixels_per_cell, ntime
+                )
+                snow = (block == 100) & selected[:, None, :]
+                bare = (block == 0) & selected[:, None, :]
+                snow_count = np.count_nonzero(snow, axis=2)
+                valid_count = snow_count + np.count_nonzero(bare, axis=2)
+                frequency = np.full(snow_count.shape, np.nan, dtype=np.float64)
+                np.divide(snow_count, valid_count, out=frequency, where=valid_count > 0)
+                cp[y0:y1, x0:x1] = frequency.reshape(
+                    col1 - col0, pixel_ratio_y, pixel_ratio_x
+                ).transpose(1, 0, 2).reshape(pixel_ratio_y, (col1 - col0) * pixel_ratio_x)
             else:
-                condition = np.logical_and(stack_HR_scf[j, i,:] > scf_1, 
-                               stack_HR_scf[j, i,:] <= scf_2)
-            
-            selected = np.flatnonzero(condition)
-            block = stack_HR[y_j:y_j+pixel_ratio_y, x_i:x_i+pixel_ratio_x, :]
-            snow_count = np.zeros(block.shape[:2], dtype=np.int64)
-            snow_free_count = np.zeros_like(snow_count)
-            # Bound memory when the entire basin is one coarse cell.
-            chunk_size = max(1, (32 * 1024**2) // max(
-                1, block.shape[0] * block.shape[1] * (block.dtype.itemsize + 1)
-            ))
-            for start in range(0, selected.size, chunk_size):
-                observations = block[:, :, selected[start:start + chunk_size]]
-                snow_count += np.count_nonzero(observations == 100, axis=2)
-                snow_free_count += np.count_nonzero(observations == 0, axis=2)
-                del observations
-            valid_count = snow_count + snow_free_count
-            frequency = cp[y_j:y_j+pixel_ratio_y, x_i:x_i+pixel_ratio_x]
-            frequency.fill(np.nan)
-            np.divide(snow_count, valid_count, out=frequency, where=valid_count > 0)
-            occurence[j,i] = selected.size
-            
-            # advance column counter by number of high resolution pixels
-            # contained in one low resoution pixels
-            x_i += pixel_ratio_x
-        
-        # advance row counter by number of high resolution pixels
-        # contained in one low resoution pixels
-        y_j += pixel_ratio_y
-            
+                # Large aggregation blocks (the basin-wide CP_sca case) are
+                # processed by HR-pixel slices to cap temporary memory.
+                for local_col, col in enumerate(range(col0, col1)):
+                    bx0, bx1 = col * pixel_ratio_x, (col + 1) * pixel_ratio_x
+                    dates = selected[local_col]
+                    pixel_batch = max(1, max_batch_values // max(1, ntime))
+                    for hr_row in range(y0, y1):
+                        for pixel0 in range(bx0, bx1, pixel_batch):
+                            pixel1 = min(pixel0 + pixel_batch, bx1)
+                            observations = stack_HR[hr_row, pixel0:pixel1, :][:, dates]
+                            snow_count = np.count_nonzero(observations == 100, axis=1)
+                            valid_count = np.count_nonzero(
+                                (observations == 100) | (observations == 0), axis=1
+                            )
+                            cp[hr_row, pixel0:pixel1] = np.divide(
+                                snow_count, valid_count,
+                                out=np.full(pixel1 - pixel0, np.nan),
+                                where=valid_count > 0,
+                            )
+
     return cp, occurence
 
 
