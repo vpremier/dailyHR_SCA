@@ -35,7 +35,7 @@ from osgeo import gdal
 
 
 DEFAULT_FILE = Path(
-    "/mnt/CEPH_PROJECTS/SNOWCOP/Dataset_eotraining/daillySCA/Aguirre_hy2021_SCA_GAM.nc"
+    "/mnt/CEPH_PROJECTS/FRAM3S/RiskMonitoring/Senales/DAILY_HARM/Senales_hy1516_SCA_GAM_harm.nc"
 )
 SPECIAL_COLORS = {
     200: "#f4a261",

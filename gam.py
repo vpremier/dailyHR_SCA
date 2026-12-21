@@ -21,6 +21,7 @@ import _pickle as pickle
 import matplotlib.gridspec as gridspec
 import gc
 from copy import deepcopy
+from memory_runtime import iter_parallel_results
 
 from utils import *
 from loading import *
@@ -501,14 +502,36 @@ def train_gam(csv_path, pickle_path, features, terms, stack_HR_complete, df_HR_c
 
 
 
-def run_gam(csv_path, pickle_path, features, terms, df, df_HR_complete, 
+def predict_in_batches(model, feature_values, features, count, batch_size=25000):
+    """Bound the feature and spline matrices while preserving pixel order."""
+    if not isinstance(batch_size, (int, np.integer)) or batch_size <= 0:
+        raise ValueError("gam_prediction_batch_size must be a positive integer")
+    labels = np.empty(count, dtype=bool)
+    for start in range(0, count, batch_size):
+        stop = min(start + batch_size, count)
+        columns = [
+            np.full(stop - start, feature_values[name])
+            if np.ndim(feature_values[name]) == 0
+            else feature_values[name][start:stop]
+            for name in features
+        ]
+        labels[start:stop] = model.predict(np.column_stack(columns))
+    return labels
+
+
+def run_gam(csv_path, pickle_path, features, terms, df, df_HR_complete,
             stack_SCF, stack_HR, stack_HR_complete, scf_range_dic, CP_scf_dic, 
             mask, indices, dem_path, folder_list=None,
             nsamples = 1000, pixel_ratio = 20, nv_thres = 40, codes = [205, 210, 254, 255],
             nclusters=5, lam_par={'lam_min':1e-2, 'lam_max': 1e4, 'n':100}, 
             cloud_thres_train = 2, N_proc = -1, ow=False,
-            CP_sca_dic=None, sca_range_dic=None):
+            CP_sca_dic=None, sca_range_dic=None, prediction_batch_size=25000,
+            mask_nv_thres=None):
     
+    if not isinstance(prediction_batch_size, (int, np.integer)) or prediction_batch_size <= 0:
+        raise ValueError("gam_prediction_batch_size must be a positive integer")
+    print(f"GAM prediction: {N_proc} workers, {prediction_batch_size} pixels per batch",
+          flush=True)
     # get the indices of valid pixels
     i0, iend, j0, jend = indices
     
@@ -523,11 +546,12 @@ def run_gam(csv_path, pickle_path, features, terms, df, df_HR_complete,
                     sca_range_dic=sca_range_dic)
     
     
-    mask_LR = get_LR_mask(mask[j0:jend+1,i0:iend+1], pixel_ratio=pixel_ratio, 
-                          nv_thres=nv_thres)
+    mask_LR = get_LR_mask(
+        mask[j0:jend+1, i0:iend+1], pixel_ratio=pixel_ratio,
+        nv_thres=nv_thres if mask_nv_thres is None else mask_nv_thres,
+    )
     dic_features = load_GMfeatures(features, dem_path, indices)
     
-    test_dic = dict.fromkeys(features)
     
     
     # consider the complete dataset but limted at 5 months before
@@ -600,6 +624,7 @@ def run_gam(csv_path, pickle_path, features, terms, df, df_HR_complete,
         del ndsi_after_complete
 
     def load_date(i):
+        test_dic = dict.fromkeys(features)
         date = df.index[i]
         print ('\nElaborating date: ' + str(date.date()))
 
@@ -674,7 +699,7 @@ def run_gam(csv_path, pickle_path, features, terms, df, df_HR_complete,
                 sca = estimate_sca_from_scf(SCFMap, mask_LR)
 
             if 'SCA' in features:
-                test_dic['SCA'] = [sca]*np.sum(mask_rec).item(0)
+                test_dic['SCA'] = sca
 
             if 'CP_sca' in features:
                 cp_sca_map = get_CP_sca(
@@ -689,9 +714,10 @@ def run_gam(csv_path, pickle_path, features, terms, df, df_HR_complete,
                 test_dic['CP_sca'] = cp_sca_map[mask_rec].flatten()
             
                 
-            X_test =  np.vstack([test_dic[key] for key in features]).transpose()
-
-            label = gam.predict(X_test)
+            label = predict_in_batches(
+                gam, test_dic, features, int(np.count_nonzero(mask_rec)),
+                batch_size=prediction_batch_size,
+            )
             snowMap[mask_rec] = label*100
         
         snowMap[mask[j0:jend+1,i0:iend+1]] = 255
@@ -712,11 +738,24 @@ def run_gam(csv_path, pickle_path, features, terms, df, df_HR_complete,
             
         return (snowMap, SCFMap, cloud_perc, sca, valid_HR, cloud_perc_LR, sca_LR)
     
-    (snowMap, SCFMap, cloud_perc, sca, valid_HR, cloud_perc_LR, sca_LR) = \
-        zip(*Parallel(n_jobs=N_proc)(delayed(load_date)(i) for i in range(len(df))))   
-    
-    stack_HR = np.moveaxis(np.array(snowMap),0,-1)
-    stack_SCF = np.moveaxis(np.array(SCFMap),0,-1) 
+    output_hr = None
+    output_scf = None
+    statistics = [None] * len(df)
+    for i, result in iter_parallel_results(
+        (delayed(load_date)(i) for i in range(len(df))), N_proc
+    ):
+        snow_map, scf_map, *stats = result
+        if output_hr is None:
+            output_hr = np.moveaxis(np.empty(
+                (len(df), *snow_map.shape), dtype=snow_map.dtype
+            ), 0, -1)
+            output_scf = np.moveaxis(np.empty(
+                (len(df), *scf_map.shape), dtype=scf_map.dtype
+            ), 0, -1)
+        output_hr[:, :, i] = snow_map
+        output_scf[:, :, i] = scf_map
+        statistics[i] = stats
+    cloud_perc, sca, valid_HR, cloud_perc_LR, sca_LR = zip(*statistics)
     
     
   
@@ -728,7 +767,6 @@ def run_gam(csv_path, pickle_path, features, terms, df, df_HR_complete,
     
     
     #clear memory
-    del (snowMap, SCFMap)
     gc.collect()
     
-    return stack_HR, stack_SCF, df
+    return output_hr, output_scf, df

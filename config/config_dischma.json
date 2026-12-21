@@ -1,0 +1,25 @@
+{
+  "catchment": "Dischma",
+  "hy_xxxx": "hy1314",
+  "emisphere": "North",
+  "HR_directories": {
+    "Sentinel2": "/mnt/CEPH_PROJECTS/FRAM3S/Dischma/Dischma/SnowFLAKES/Sentinel-2",
+    "Landsat8": "/mnt/CEPH_PROJECTS/FRAM3S/Dischma/Dischma/SnowFLAKES/Landsat/Landsat-8",
+    "Landsat9": "/mnt/CEPH_PROJECTS/FRAM3S/Dischma/Dischma/SnowFLAKES/Landsat/Landsat-9",
+    "Landsat7": "/mnt/CEPH_PROJECTS/FRAM3S/Dischma/Dischma/SnowFLAKES/Landsat/Landsat-7"
+  },
+  "HR_pattern": "*/*_SnowFLAKES.tif",
+  "LR_directory": "/mnt/CEPH_PROJECTS/FRAM3S/Dischma/Dischma/VNP10A1",
+  "LR_pattern": "VNP10A1_*.tif",
+  "use_lr_grid": true,
+  "outfld": "/mnt/CEPH_PROJECTS/FRAM3S/Dischma/Dischma/DAILY",
+  "DEM_path": "/mnt/CEPH_PROJECTS/FRAM3S/Dischma/Dischma/SnowFLAKES/Sentinel-2/01_TEST_auxiliary_folder/DEM.tif",
+  "pixel_ratio": 20,
+  "parallel_jobs": -1,
+  "gam_prediction_batch_size": 25000,
+  "snow_thres":20,
+  "outformat": "nc",
+  "exclude_LR": false,
+  "gapfilling_flag": true,
+  "downscaling_flag": true
+}

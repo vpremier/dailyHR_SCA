@@ -58,9 +58,10 @@ def _circular_doy_distance(first, second):
 
 
 def _calibrate_missing(
-    template, fill_mask, fixed_map, target_sca, weights, minimum_values=None
+    template, fill_mask, fixed_map, target_sca, weights, minimum_values=None,
+    maximum_values=None,
 ):
-    """Shift a template monotonically until its weighted basin mean is SCA."""
+    """Shift a template within cell bounds toward the requested weighted SCA."""
     result = fixed_map.copy()
     total_weight = float(weights.sum())
     fill_weight = np.where(fill_mask, weights, 0.0)
@@ -76,28 +77,40 @@ def _calibrate_missing(
     else:
         minimum = np.asarray(minimum_values, dtype=float)[fill_mask]
         minimum = np.where(np.isfinite(minimum), np.clip(minimum, 0, 100), 0)
-    minimum_mass = float(np.sum(minimum * fill_weight[fill_mask]))
+    if maximum_values is None:
+        maximum = np.full(np.count_nonzero(fill_mask), 100.0)
+    else:
+        maximum = np.asarray(maximum_values, dtype=float)[fill_mask]
+        maximum = np.where(np.isfinite(maximum), np.clip(maximum, 0, 100), 100)
+    selected_weights = fill_weight[fill_mask]
+    minimum_mass = float(np.sum(minimum * selected_weights))
+    maximum_mass = float(np.sum(maximum * selected_weights))
     requested_mass = float(np.clip(
-        requested_mass, minimum_mass, 100.0 * capacity
+        requested_mass, minimum_mass, maximum_mass
     ))
+    if requested_mass == minimum_mass:
+        result[fill_mask] = minimum
+        return result
+    if requested_mass == maximum_mass:
+        result[fill_mask] = maximum
+        return result
 
     probabilities = np.clip(template[fill_mask] / 100.0, 1e-4, 1 - 1e-4)
     logits = np.log(probabilities / (1.0 - probabilities))
-    selected_weights = fill_weight[fill_mask]
 
     lower = -40.0
     upper = 40.0
     for _ in range(60):
         midpoint = (lower + upper) / 2.0
         values = 100.0 / (1.0 + np.exp(-(logits + midpoint)))
-        mass = float(np.sum(np.maximum(values, minimum) * selected_weights))
+        mass = float(np.sum(np.clip(values, minimum, maximum) * selected_weights))
         if mass < requested_mass:
             lower = midpoint
         else:
             upper = midpoint
-    result[fill_mask] = np.maximum(
+    result[fill_mask] = np.clip(
         100.0 / (1.0 + np.exp(-(logits + (lower + upper) / 2.0))),
-        minimum,
+        minimum, maximum,
     )
     return result
 

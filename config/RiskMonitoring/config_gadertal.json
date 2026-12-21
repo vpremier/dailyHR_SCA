@@ -1,0 +1,20 @@
+{
+  "catchment": "Gadertal",
+  "hy_xxxx": "hy2526",
+  "emisphere": "North",
+  "HR_directories": {
+    "Sentinel2": "/mnt/CEPH_PROJECTS/FRAM3S/RiskMonitoring/Gadertal/SnowFLAKES/Sentinel-2",
+    "Landsat7": "/mnt/CEPH_PROJECTS/FRAM3S/RiskMonitoring/Gadertal/SnowFLAKES/Landsat/Landsat-7",
+    "Landsat8": "/mnt/CEPH_PROJECTS/FRAM3S/RiskMonitoring/Gadertal/SnowFLAKES/Landsat/Landsat-8",
+    "Landsat9": "/mnt/CEPH_PROJECTS/FRAM3S/RiskMonitoring/Gadertal/SnowFLAKES/Landsat/Landsat-9"
+  },
+  "HR_pattern": "*/*_SnowFLAKES.tif",
+  "LR_directory": "/mnt/CEPH_PROJECTS/FRAM3S/RiskMonitoring/Gadertal/MOD10A1",
+  "outfld": "/mnt/CEPH_PROJECTS/FRAM3S/RiskMonitoring/Gadertal/DAILY",
+  "DEM_path": "/mnt/CEPH_PROJECTS/FRAM3S/RiskMonitoring/Gadertal/SnowFLAKES/Sentinel-2/01_TEST_auxiliary_folder/DEM.tif",
+  "pixel_ratio": 20,
+  "outformat": "nc",
+  "exclude_LR": false,
+  "gapfilling_flag": true,
+  "downscaling_flag": true
+}

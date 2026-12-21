@@ -3,14 +3,14 @@
   "hy_xxxx": "hy2526",
   "emisphere": "North",
   "HR_directories": {
-    "Sentinel2": "/mnt/CEPH_PROJECTS/PROSNOW/Careser/Sentinel2",
+    "Sentinel2": "/mnt/CEPH_PROJECTS/FRAM3S/Valentina/Careser/SnowFLAKES/Sentinel-2",
     "Landsat8": null,
     "Landsat9": null
   },
   "HR_pattern": "*/*_SnowFLAKES.tif",
-  "LR_directory": "/mnt/CEPH_PROJECTS/PROSNOW/Careser/MOD10A1",
-  "outfld": "/mnt/CEPH_PROJECTS/PROSNOW/Careser/daily_MOD10A1_new",
-  "DEM_path": "/mnt/CEPH_PROJECTS/PROSNOW/Careser/Sentinel2/01_TEST_auxiliary_folder/DEM.tif",
+  "LR_directory": "/mnt/CEPH_PROJECTS/FRAM3S/Valentina/Careser/MOD10A1",
+  "outfld": "/mnt/CEPH_PROJECTS/FRAM3S/Valentina/Careser/DAILY",
+  "DEM_path": "/mnt/CEPH_PROJECTS/FRAM3S/Valentina/Careser/SnowFLAKES/Sentinel-2/01_TEST_auxiliary_folder/DEM.tif",
   "pixel_ratio": 25,
   "outformat": "nc",
   "exclude_LR": false,

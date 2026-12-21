@@ -1,6 +1,6 @@
 {
   "catchment": "Maipo",
-  "hy_xxxx": "hy1314",
+  "hy_xxxx": "hy1516",
   "emisphere": "South",
   "HR_directories": {
     "Sentinel2": "/mnt/CEPH_PROJECTS/SNOWCOP/SWE_processing/Maipo/SnowFLAKES/Sentinel-2",
@@ -13,6 +13,8 @@
   "outfld": "/mnt/CEPH_PROJECTS/SNOWCOP/SWE_processing/Maipo/DAILY",
   "DEM_path": "/mnt/CEPH_PROJECTS/SNOWCOP/SWE_processing/Maipo/SnowFLAKES/Sentinel-2/01_TEST_auxiliary_folder/DEM.tif",
   "pixel_ratio": 10,
+  "parallel_jobs": -1,
+  "gam_prediction_batch_size": 25000,
   "snow_thres":20,
   "outformat": "nc",
   "exclude_LR": false,

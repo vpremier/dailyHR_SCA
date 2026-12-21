@@ -23,11 +23,9 @@ from loading import *
 
 def cp_scf(stack_HR, stack_HR_scf, scf_1, scf_2, pixel_ratio = 20):
     """
-    This function calculates the coinditional probability conditioned by
-    the fractional snow cover. It is calculated pixelwise (high resolution map) 
-    as the number of occurrence of a pixel classified as snow given a specific 
-    SCF range (aggregated map) over the total occurrences of that specific SCF 
-    range.
+    Compute the snow frequency for each HR pixel within the selected SCF range.
+    Only observed snow (100) and snow-free (0) labels contribute. A pixel with
+    no valid observations in the range has an undefined frequency (NaN).
     
     Parameters
     ----------
@@ -88,14 +86,24 @@ def cp_scf(stack_HR, stack_HR_scf, scf_1, scf_2, pixel_ratio = 20):
                 condition = np.logical_and(stack_HR_scf[j, i,:] > scf_1, 
                                stack_HR_scf[j, i,:] <= scf_2)
             
-            condition = condition.squeeze()
-             
-            cp[y_j:y_j+pixel_ratio_y, x_i:x_i+pixel_ratio_x] = \
-                        (np.sum(stack_HR[y_j:y_j+pixel_ratio_y,
-                                         x_i:x_i+pixel_ratio_x,condition] == 100,
-                                                    2)/sum(condition))
-            
-            occurence[j,i] = sum(condition)
+            selected = np.flatnonzero(condition)
+            block = stack_HR[y_j:y_j+pixel_ratio_y, x_i:x_i+pixel_ratio_x, :]
+            snow_count = np.zeros(block.shape[:2], dtype=np.int64)
+            snow_free_count = np.zeros_like(snow_count)
+            # Bound memory when the entire basin is one coarse cell.
+            chunk_size = max(1, (32 * 1024**2) // max(
+                1, block.shape[0] * block.shape[1] * (block.dtype.itemsize + 1)
+            ))
+            for start in range(0, selected.size, chunk_size):
+                observations = block[:, :, selected[start:start + chunk_size]]
+                snow_count += np.count_nonzero(observations == 100, axis=2)
+                snow_free_count += np.count_nonzero(observations == 0, axis=2)
+                del observations
+            valid_count = snow_count + snow_free_count
+            frequency = cp[y_j:y_j+pixel_ratio_y, x_i:x_i+pixel_ratio_x]
+            frequency.fill(np.nan)
+            np.divide(snow_count, valid_count, out=frequency, where=valid_count > 0)
+            occurence[j,i] = selected.size
             
             # advance column counter by number of high resolution pixels
             # contained in one low resoution pixels

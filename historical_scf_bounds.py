@@ -8,12 +8,18 @@ def aggregate_hr_stack_to_scf(
     pixel_ratio=20,
     nv_thres=40,
     time_chunk_size=8,
+    *,
+    mask_hr=None,
+    return_bounds=False,
 ):
     """Aggregate a binary HR snow stack to LR fractional snow cover.
 
     Values in the inclusive range 0--100 are treated as valid. Other values
     are no-data. An LR cell is valid when it contains fewer than ``nv_thres``
     no-data HR pixels, matching the convention used by ``utils.scf``.
+    When requested, also return lower and upper SCF bounds using the full
+    unmasked area of each block. Unknown pixels contribute 0 to the lower
+    bound and 100 to the upper bound.
     """
     stack_hr = np.asarray(stack_hr)
     if stack_hr.ndim != 3:
@@ -41,18 +47,32 @@ def aggregate_hr_stack_to_scf(
     blocks = trimmed.reshape(
         rows_lr, ratio_y, cols_lr, ratio_x, stack_hr.shape[2]
     )
+    block_size = ratio_y * ratio_x
+    if mask_hr is not None:
+        mask_hr = np.asarray(mask_hr, dtype=bool)
+        if mask_hr.shape != stack_hr.shape[:2]:
+            raise ValueError("mask_hr must match the HR spatial dimensions")
+        within_basin = (~mask_hr[:trimmed.shape[0], :trimmed.shape[1]]).reshape(blocks.shape[:4])
+        block_area = within_basin.sum(axis=(1, 3))[:, :, None]
+    else:
+        block_area = block_size
     stack_scf = np.full(
         (rows_lr, cols_lr, stack_hr.shape[2]),
         205.0,
         dtype=np.float32,
     )
+    if return_bounds:
+        lower = np.zeros_like(stack_scf)
+        upper = np.full_like(stack_scf, 100)
     for start in range(0, stack_hr.shape[2], time_chunk_size):
         stop = min(start + time_chunk_size, stack_hr.shape[2])
         block_chunk = blocks[:, :, :, :, start:stop]
         valid = block_chunk >= 0
         valid &= block_chunk <= 100
+        if mask_hr is not None:
+            valid &= within_basin[..., None]
         valid_count = valid.sum(axis=(1, 3))
-        invalid_count = ratio_y * ratio_x - valid_count
+        invalid_count = block_size - valid_count
         snow_sum = np.sum(
             block_chunk,
             axis=(1, 3),
@@ -63,6 +83,14 @@ def aggregate_hr_stack_to_scf(
         usable = np.logical_and(invalid_count < nv_thres, valid_count > 0)
         result_chunk = stack_scf[:, :, start:stop]
         result_chunk[usable] = snow_sum[usable] / valid_count[usable]
+        if return_bounds:
+            np.divide(snow_sum, block_area, out=lower[:, :, start:stop], where=block_area > 0)
+            np.divide(
+                snow_sum + 100 * (block_area - valid_count), block_area,
+                out=upper[:, :, start:stop], where=block_area > 0,
+            )
+    if return_bounds:
+        return stack_scf, lower, upper
     return stack_scf
 
 

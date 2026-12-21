@@ -16,6 +16,7 @@ from tqdm import tqdm
 from tqdm_joblib import tqdm_joblib
 import gc
 from collections.abc import Mapping
+from memory_runtime import iter_parallel_results
 
 
 from utils import *
@@ -92,6 +93,107 @@ def validate_raster_grid(path, reference_path, pixel_ratio=1, label="raster"):
             f"Expected size {expected_size} and geotransform {expected_gt}, "
             f"got size {actual_size} and geotransform {raster_gt}: {path}"
         )
+
+
+def dem_lr_read_windows(lr_paths, dem_path, pixel_ratio):
+    """Return each LR raster's inclusive pixel window covering the DEM."""
+    if not isinstance(pixel_ratio, int) or pixel_ratio < 1:
+        raise ValueError("pixel_ratio must be a positive integer")
+
+    dem_result = open_image(dem_path)
+    if dem_result is None:
+        raise FileNotFoundError(f"Could not open DEM: {dem_path}")
+    _, dem_info = dem_result
+    dem_width, dem_height = dem_info["X_Y_raster_size"]
+    _, dem_dx, dem_rx, _, dem_ry, dem_dy = dem_info["geotransform"]
+    if dem_width % pixel_ratio or dem_height % pixel_ratio:
+        raise ValueError("DEM dimensions must be divisible by pixel_ratio.")
+    if dem_rx or dem_ry or dem_dx <= 0 or dem_dy >= 0 or not dem_info["projection"]:
+        raise ValueError("The DEM must be north-up and have a CRS.")
+
+    left, bottom, right, top = dem_info["extent"]
+    width, height = dem_width // pixel_ratio, dem_height // pixel_ratio
+    windows = {}
+    for path in lr_paths:
+        result = open_image(path)
+        if result is None:
+            raise FileNotFoundError(f"Could not open LR raster: {path}")
+        _, info = result
+        lr_x, lr_dx, lr_rx, lr_y, lr_ry, lr_dy = info["geotransform"]
+        if (
+            info["projection"] != dem_info["projection"]
+            or lr_rx or lr_ry or lr_dx <= 0 or lr_dy >= 0
+            or not np.allclose(
+                (lr_dx, lr_dy), (dem_dx * pixel_ratio, dem_dy * pixel_ratio),
+                rtol=0, atol=1e-6,
+            )
+        ):
+            raise ValueError(
+                "The LR raster must be north-up, share the DEM CRS, and have "
+                f"pixel sizes equal to the DEM pixel sizes times pixel_ratio: {path}"
+            )
+
+        col = (left - lr_x) / lr_dx
+        row = (top - lr_y) / lr_dy
+        col0, row0 = round(col), round(row)
+        col_end, row_end = col0 + width, row0 + height
+        if not np.allclose(
+            (col, row, (right - lr_x) / lr_dx, (bottom - lr_y) / lr_dy),
+            (col0, row0, col_end, row_end), rtol=0, atol=1e-6,
+        ):
+            raise ValueError(f"DEM bounds must align with LR pixel edges: {path}")
+        lr_width, lr_height = info["X_Y_raster_size"]
+        if col0 < 0 or row0 < 0 or col_end > lr_width or row_end > lr_height:
+            raise ValueError(f"The DEM extent must fit inside the LR raster: {path}")
+
+        windows[path] = (col0, col_end - 1, row0, row_end - 1)
+
+    return windows
+
+
+def lr_grid_hr_window(lr_paths, dem_path, pixel_ratio):
+    """Return the inclusive DEM window covered by the native LR grid."""
+    if not isinstance(pixel_ratio, int) or pixel_ratio < 1:
+        raise ValueError("pixel_ratio must be a positive integer")
+
+    _, dem_info = open_image(dem_path)
+    _, lr_info = open_image(lr_paths[0])
+    hr_x, hr_dx, hr_rx, hr_y, hr_ry, hr_dy = dem_info["geotransform"]
+    lr_x, lr_dx, lr_rx, lr_y, lr_ry, lr_dy = lr_info["geotransform"]
+    if (
+        not dem_info["projection"]
+        or lr_info["projection"] != dem_info["projection"]
+        or any((hr_rx, hr_ry, lr_rx, lr_ry))
+        or hr_dx <= 0
+        or hr_dy >= 0
+        or not np.allclose(
+            (lr_dx, lr_dy), (hr_dx * pixel_ratio, hr_dy * pixel_ratio),
+            rtol=0, atol=1e-6,
+        )
+    ):
+        raise ValueError(
+            "The native LR grid requires north-up rasters with the same CRS "
+            "and LR pixel sizes equal to the DEM pixel sizes times pixel_ratio."
+        )
+
+    x_offset, y_offset = (lr_x - hr_x) / hr_dx, (lr_y - hr_y) / hr_dy
+    i0, j0 = round(x_offset), round(y_offset)
+    if not np.allclose((x_offset, y_offset), (i0, j0), rtol=0, atol=1e-6):
+        raise ValueError("The native LR grid origin must fall on a DEM pixel edge.")
+
+    lr_width, lr_height = lr_info["X_Y_raster_size"]
+    hr_width, hr_height = dem_info["X_Y_raster_size"]
+    iend = i0 + lr_width * pixel_ratio - 1
+    jend = j0 + lr_height * pixel_ratio - 1
+    if i0 < 0 or j0 < 0 or iend >= hr_width or jend >= hr_height:
+        raise ValueError("The native LR footprint must fit inside the DEM extent.")
+
+    for path in lr_paths[1:]:
+        _, info = open_image(path)
+        if info != lr_info:
+            raise ValueError(f"LR raster uses a different grid than {lr_paths[0]}: {path}")
+
+    return (i0, iend, j0, jend), lr_info
 
 
 def _path_frame(paths, column_prefix):
@@ -171,7 +273,7 @@ def load_df(HR_list, LR_list, date_start, date_end,
 
 def load_date(df, i, mask, indices, codes=[205, 210, 255, 254], resType='HR', 
               binary=False, snow_thres=None, aggregate=False, params_scf = None, 
-              cloud_thres=None, compute_stats=False):
+              cloud_thres=None, compute_stats=False, read_windows=None):
     """
     Load a snow cover map from file paths stored in a DataFrame. If more
     images are available for the same date, they are combined. 
@@ -200,6 +302,8 @@ def load_date(df, i, mask, indices, codes=[205, 210, 255, 254], resType='HR',
         Cloud coverage threshold to invalidate an image.
     compute_stats : bool, optional
         Compute additional statistics if True (default: False).
+    read_windows : dict, optional
+        Source raster windows by path. The mask is still subset using indices.
 
     Returns:
     -------
@@ -232,7 +336,7 @@ def load_date(df, i, mask, indices, codes=[205, 210, 255, 254], resType='HR',
         print("At least one image is available.")
         binary = (resType == 'HR')  # Binary processing only for HR
         snowMap = compare_snowMaps(valid_paths, indices, binary=binary, 
-                                   snow_thres=snow_thres)
+                                   snow_thres=snow_thres, read_windows=read_windows)
     else:
         print("No valid images available. Returning an empty dataset.")
         # snowMap = mask.isel(band=0).drop_vars("band", errors="ignore").copy(deep=True) * 1  
@@ -296,7 +400,7 @@ def load_date(df, i, mask, indices, codes=[205, 210, 255, 254], resType='HR',
 
 def load_3Dstack(df, mask, indices, codes=[205, 210, 255, 254], resType='HR', 
                  binary=False, snow_thres=None, aggregate=False, params_scf=None,
-                 cloud_thres=None, compute_stats=False, N_proc=-1):
+                 cloud_thres=None, compute_stats=False, N_proc=-1, read_windows=None):
     """
     Loads a 3D stack of snow cover maps from raster file paths stored in a pandas DataFrame.
 
@@ -322,6 +426,8 @@ def load_3Dstack(df, mask, indices, codes=[205, 210, 255, 254], resType='HR',
         Compute additional statistics if True (default: False).
     N_proc : int, optional
         Number of parallel processes to use (default: -1, meaning all available CPUs).
+    read_windows : dict, optional
+        Source raster windows by path when their offsets differ from the mask.
 
     Returns:
     -------
@@ -331,28 +437,33 @@ def load_3Dstack(df, mask, indices, codes=[205, 210, 255, 254], resType='HR',
         Updated dataframe with computed statistics (Cloud %, SCA, valid HR pixels).
     """
 
-    # Initialize tqdm progress bar
+    snowMaps = None
+    stats_list = [None] * len(df)
     with tqdm_joblib(tqdm(desc="Processing dates", total=len(df))):
-        results = Parallel(n_jobs=N_proc)(
+        results = iter_parallel_results((
             delayed(load_date)(
                 df, i, mask, indices, codes=codes, resType=resType, 
                 binary=binary, snow_thres=snow_thres, aggregate=aggregate, 
-                params_scf=params_scf, cloud_thres=cloud_thres, compute_stats=compute_stats
+                params_scf=params_scf, cloud_thres=cloud_thres, compute_stats=compute_stats,
+                read_windows=read_windows,
             ) for i in range(len(df))
-        )
-
-    # Unpack results
+        ), N_proc)
+        for i, result in results:
+            if compute_stats:
+                snow_map, stats_list[i] = result
+            else:
+                snow_map = result
+            if snowMaps is None:
+                # Keep each date contiguous, as in the original stacked array.
+                snowMaps = np.moveaxis(np.empty(
+                    (len(df), *snow_map.shape), dtype=snow_map.dtype
+                ), 0, -1)
+            snowMaps[:, :, i] = snow_map
+    if snowMaps is None:
+        raise ValueError("Cannot load an empty date table")
     if compute_stats:
-        snowMaps, stats_list = zip(*results)  # Unpack snowMap and stats
         stats_df = pd.DataFrame(stats_list, index=df.index)  # Convert stats to DataFrame
         df = df.join(stats_df)  # Merge stats with original df
-    else:
-        snowMaps = results  # No statistics computed
-
-    # Convert snowMaps to an xarray Dataset
-    # snowMaps = xr.concat(snowMaps, dim="time").assign_coords(time=df.index).squeeze()
-    snowMaps = np.stack(snowMaps, axis=0)
-    snowMaps = np.moveaxis(np.array(snowMaps),0,-1)
 
     return snowMaps, df
 
@@ -483,6 +594,8 @@ def load_GMfeatures(features, dem_path, indices):
     ncols = jend-j0 + 1
     
     feat_dic = dict.fromkeys(features)
+    # SnowFLAKES auxiliary directories use DEM.tif beside slope.tif and aspect.tif.
+    dem_path = os.fspath(dem_path)
     
     for f in features:
         if f=='elevation':
@@ -491,12 +604,12 @@ def load_GMfeatures(features, dem_path, indices):
             img = None
     
         if f=='slope':
-            img, info = open_image(dem_path.replace('dem','slope'))
+            img, info = open_image(re.sub(r"dem(?=\.tiff?$)", "slope", dem_path, flags=re.I))
             feat_dic[f] = img.ReadAsArray(i0, j0, nrows, ncols)
             img = None
     
         if "aspect" in f:
-            img, info = open_image(dem_path.replace('dem','aspect'))
+            img, info = open_image(re.sub(r"dem(?=\.tiff?$)", "aspect", dem_path, flags=re.I))
             aspect = img.ReadAsArray(i0, j0, nrows, ncols)
             aspect[np.isnan(aspect)] = 0
             img = None

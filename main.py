@@ -9,16 +9,17 @@ import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
 
 from loading import (
-    discover_files, get_mask_indices, load_3Dstack, load_df, load_mask,
-    validate_raster_grid,
+    dem_lr_read_windows, discover_files, get_mask_indices, load_3Dstack, load_df, load_mask,
+    lr_grid_hr_window, validate_raster_grid,
 )
 from gam import run_gam
+from glacier_reconstruction import propagate_glacier_values
 from downscaling import get_cp_scf
 from dask_runtime import gateway_joblib_backend
 from historical_scf_bounds import aggregate_hr_stack_to_scf
 from sca_constrained_reconstruction import lr_cell_weights_from_mask
 from scf_interpolation import interpolate_lr_scf
-from utils import get_new_info, load_config, save_nc
+from utils import get_new_info, hr_scf_invalid_cutoff, load_config, save_nc
 
 
 def _season_dates(config):
@@ -27,7 +28,7 @@ def _season_dates(config):
     season = config["hy_xxxx"]
     if config["emisphere"] == "South":
         return f"20{season[2:4]}-04-01", f"20{season[4:6]}-03-31", season
-    return f"20{season[2:4]}-09-01", f"20{season[4:6]}-07-31", season
+    return f"20{season[2:4]}-10-01", f"20{season[4:6]}-09-30", season
 
 
 def _lr_info(info, pixel_ratio, indices):
@@ -122,7 +123,6 @@ def run_scf_interpolation(config_path="config/config_aguirre.json", save=True,
 
 
 def _run_scf_interpolation(config, save=True):
-    os.makedirs(config["outfld"], exist_ok=True)
     date_start, date_end, season = _season_dates(config)
     hr_pattern = config.get("HR_pattern", "*/*_SnowFLAKES.tif")
     hr_lists = {}
@@ -133,51 +133,72 @@ def _run_scf_interpolation(config, save=True):
         pattern = hr_pattern if isinstance(source, str) else source.get("pattern", hr_pattern)
         hr_lists[sensor] = discover_files(folder, pattern)
     if not any(hr_lists.values()):
-        raise FileNotFoundError("No HR files matched config_aguirre.json")
+        raise FileNotFoundError("No HR files matched the configured HR directories")
     lr_list = discover_files(config["LR_directory"], config.get("LR_pattern", "MOD10*.tif"))
     if not lr_list:
         raise FileNotFoundError("No LR files matched the configured LR directory")
 
     pixel_ratio = config["pixel_ratio"]
+    hr_invalid_cutoff = hr_scf_invalid_cutoff(config)
     dem_path = config["DEM_path"]
+    use_lr_grid = config.get("use_lr_grid", False)
     for sensor, files in hr_lists.items():
-        validate_raster_grid(files[0], dem_path, pixel_ratio=1, label=f"{sensor} HR raster")
-    validate_raster_grid(lr_list[0], dem_path, pixel_ratio=pixel_ratio, label="LR raster")
-
+        if files:
+            validate_raster_grid(files[0], dem_path, pixel_ratio=1, label=f"{sensor} HR raster")
     df, df_history, _ = load_df(
         hr_lists, lr_list, date_start, date_end, [],
         exclude_LR=config.get("exclude_LR", False),
     )
+    hr_window = None
+    lr_read_windows = None
+    if use_lr_grid:
+        if not df.ne("M").to_numpy().any():
+            raise ValueError(f"No HR or LR acquisitions from {date_start} through {date_end}.")
+        hr_window, info_lr = lr_grid_hr_window(lr_list, dem_path, pixel_ratio)
+    else:
+        season_lr_paths = set(df.filter(like="LR_fileName").to_numpy().ravel()) - {"M"}
+        lr_read_windows = dem_lr_read_windows(sorted(season_lr_paths), dem_path, pixel_ratio)
+
+    os.makedirs(config["outfld"], exist_ok=True)
     mask, _, _, mask_lr, info = load_mask(
         dem_path, pixel_ratio=pixel_ratio, dem_suffix="DEM",
         water_suffix="Water_Mask", glacier_suffix="glacier_mask",
-        include_glacier=False,
+        include_glacier=False, lr_window_hr=hr_window,
     )
-    indices_hr = get_mask_indices(mask, info, None, resType="HR", pixel_ratio=pixel_ratio)
-    indices_lr = get_mask_indices(mask, info, None, resType="LR", pixel_ratio=pixel_ratio)
+    if use_lr_grid:
+        indices_hr = hr_window
+        lr_width, lr_height = info_lr["X_Y_raster_size"]
+        indices_lr = (0, lr_width - 1, 0, lr_height - 1)
+    else:
+        indices_hr = get_mask_indices(mask, info, None, resType="HR", pixel_ratio=pixel_ratio)
+        indices_lr = get_mask_indices(mask, info, None, resType="LR", pixel_ratio=pixel_ratio)
+        info_lr = _lr_info(info, pixel_ratio, indices_lr)
+    i0_hr, iend_hr, j0_hr, jend_hr = indices_hr
+    analysis_mask_hr = mask[j0_hr:jend_hr + 1, i0_hr:iend_hr + 1]
     codes = [200, 205, 210, 215, 255, 254]
+    hr_codes = [code for code in codes if code != 215]
     parallel_jobs = config.get("parallel_jobs", 8)
     stack_hr, df = load_3Dstack(
-        df, mask, indices_hr, resType="HR", codes=codes, binary=True,
+        df, mask, indices_hr, resType="HR", codes=hr_codes, binary=True,
         snow_thres=config.get("snow_thres", 15), compute_stats=True,
         N_proc=parallel_jobs,
     )
-    original_hr_valid = _valid(stack_hr)
+    original_hr_valid = _valid(stack_hr) | (stack_hr == 215)
     # The historical archive supplies SCF templates, GAM training data, and
     # variability/conditional-probability features.
     stack_hr_history, df_history = load_3Dstack(
-        df_history, mask, indices_hr, resType="HR", codes=codes, binary=True,
+        df_history, mask, indices_hr, resType="HR", codes=hr_codes, binary=True,
         snow_thres=config.get("snow_thres", 15), compute_stats=True,
         N_proc=parallel_jobs,
     )
     historical_scf = aggregate_hr_stack_to_scf(
         stack_hr_history, pixel_ratio=pixel_ratio,
-        nv_thres=config.get("nv_thres", 40),
+        nv_thres=hr_invalid_cutoff,
     )
     stack_scf, df = load_3Dstack(
         df, mask_lr, indices_lr, resType="LR", codes=codes,
         cloud_thres=config.get("cloud_threshold", 95), compute_stats=True,
-        N_proc=parallel_jobs,
+        N_proc=parallel_jobs, read_windows=lr_read_windows,
     )
     i0_lr, iend_lr, j0_lr, jend_lr = indices_lr
     analysis_mask_lr = np.asarray(
@@ -185,41 +206,46 @@ def _run_scf_interpolation(config, save=True):
     )
 
     weights = lr_cell_weights_from_mask(
-        mask, pixel_ratio, target_shape=stack_scf.shape[:2]
+        analysis_mask_hr, pixel_ratio, target_shape=stack_scf.shape[:2]
     )
     result, diagnostics = interpolate_lr_scf(
         stack_scf, df.index.values, historical_scf, df_history.index.values,
         mask_lr=analysis_mask_lr, cell_weights=weights,
-        stack_hr=stack_hr, pixel_ratio=pixel_ratio,
-        nv_thres=config.get("nv_thres", 40),
+        stack_hr=stack_hr, pixel_ratio=pixel_ratio, mask_hr=analysis_mask_hr,
+        nv_thres=hr_invalid_cutoff,
         max_window_days=config.get("pixelwise_window_days", 5),
         max_anchor_cloud_fraction=config.get("max_anchor_cloud_fraction", 0.1),
         max_template_cloud_fraction=config.get(
             "max_template_cloud_fraction", 0.1
         ),
         template_top_k=config.get("template_top_k", 10),
+        template_spatial_weight=config.get("template_spatial_weight", 0),
+        template_min_overlap_fraction=config.get("template_min_overlap_fraction", 0.5),
+        historical_stack_hr=(
+            stack_hr_history if config.get("template_hr_pattern_matching", False) else None
+        ),
     )
     scf_interp_result = result.copy()
     delta, epsilon = 10, 10
     params_scf = {
-        "pixel_ratio": pixel_ratio, "nv_thres": config.get("nv_thres", 40),
+        "pixel_ratio": pixel_ratio, "nv_thres": hr_invalid_cutoff,
         "scf_min": False, "scf_max": False,
     }
     cp_scf, _, scf_range = get_cp_scf(
         df_history, mask, info, indices_hr, delta, epsilon,
-        codes=[205, 210, 255, 254],
+        codes=codes,
         snow_thres=config.get("snow_thres", 15), params_scf=params_scf,
         outfld=config["outfld"], save=False, N_proc=parallel_jobs,
         stack_HR=stack_hr_history, stack_HR_scf=historical_scf,
     )
     params_sca = {
-        "pixel_ratio": (info["X_Y_raster_size"][1], info["X_Y_raster_size"][0]),
-        "nv_thres": info["X_Y_raster_size"][0] * info["X_Y_raster_size"][1],
+        "pixel_ratio": analysis_mask_hr.shape,
+        "nv_thres": analysis_mask_hr.size,
         "scf_min": False, "scf_max": False,
     }
     cp_sca, _, sca_range = get_cp_scf(
         df_history, mask, info, indices_hr, delta, epsilon,
-        codes=[205, 210, 255, 254],
+        codes=codes,
         snow_thres=config.get("snow_thres", 15), params_scf=params_sca,
         outfld=config["outfld"], save=False, N_proc=parallel_jobs,
         stack_HR=stack_hr_history,
@@ -230,28 +256,36 @@ def _run_scf_interpolation(config, save=True):
     ]
     from pygam import l, s
     terms = l(0) + s(1) + s(2) + s(3) + s(4) + s(5) + s(6) + l(7) + l(8)
-    gam_csv = os.path.join(config["outfld"], "training_set.csv")
-    gam_pickle = os.path.join(config["outfld"], "gam_terms.pickle")
+    # The CP training features depend on the HR aggregation cutoff.
+    cache_tag = f"valid_observations_cutoff_{hr_invalid_cutoff}"
+    gam_csv = os.path.join(config["outfld"], f"training_set_{cache_tag}.csv")
+    gam_pickle = os.path.join(config["outfld"], f"gam_terms_{cache_tag}.pickle")
+    glacier_propagated = propagate_glacier_values(
+        stack_hr, df.index.values, stack_hr_history, df_history.index.values
+    )
     gam_hr, _, df = run_gam(
         gam_csv, gam_pickle, features, terms, df, df_history, result,
         stack_hr, stack_hr_history, scf_range, cp_scf, mask, indices_hr,
         dem_path, nsamples=config.get("gam_nsamples", 10),
-        pixel_ratio=pixel_ratio, nv_thres=config.get("nv_thres", 40),
+        pixel_ratio=pixel_ratio, nv_thres=hr_invalid_cutoff,
+        mask_nv_thres=config.get("nv_thres", 40),
         codes=codes, nclusters=config.get("gam_nclusters", 5),
         lam_par={"lam_min": 1e-2, "lam_max": 1e4, "n": 100},
         cloud_thres_train=config.get("gam_cloud_threshold", 2),
         N_proc=parallel_jobs,
         ow=False, CP_sca_dic=cp_sca, sca_range_dic=sca_range,
+        prediction_batch_size=config.get("gam_prediction_batch_size", 25000),
     )
     provenance = np.zeros(gam_hr.shape, dtype=np.uint8)
     provenance[original_hr_valid] = 1
     provenance[(~original_hr_valid) & _valid(gam_hr)] = 4
+    provenance[glacier_propagated] = 5
     if save:
         outfld = config["outfld"]
         os.makedirs(outfld, exist_ok=True)
         season_label = season or f"{date_start}_{date_end}"
         outname = os.path.join(outfld, f"{config['catchment']}_{season_label}_SCF_interp.nc")
-        save_nc(outname, scf_interp_result, _lr_info(info, pixel_ratio, indices_lr), df,
+        save_nc(outname, scf_interp_result, info_lr, df,
                 "SCF", "percent", dtype="float32")
         save_nc(
             os.path.join(outfld, f"{config['catchment']}_{season_label}_SCA_GAM.nc"),
@@ -262,8 +296,8 @@ def _run_scf_interpolation(config, save=True):
                     provenance,
                     {
                         "long_name": "pixel reconstruction method",
-                        "flag_values": np.array([0, 1, 4], dtype=np.uint8),
-                        "flag_meanings": "not_applicable high_resolution_observation gam_gap_fill",
+                        "flag_values": np.array([0, 1, 4, 5], dtype=np.uint8),
+                        "flag_meanings": "not_applicable high_resolution_observation gam_gap_fill glacier_carry_forward",
                     },
                 )
             },
@@ -281,7 +315,7 @@ def _valid(values):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", default="config/config_snowcop.json")
+    parser.add_argument("--config", default="config/config_maipo.json")
     parser.add_argument("--no-save", action="store_true")
     parser.add_argument(
         "--dask-gateway", action="store_true", default=None,

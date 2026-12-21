@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Daily snow cover animation</title>
+<style>
+  body { margin: 0; background: #e7edf4; color: #16283e;
+          font: 1rem system-ui, sans-serif; }
+  main { max-width: 1440px; margin: auto; padding: 1rem; text-align: center; }
+  video { display: block; width: auto; max-width: 100%; max-height: 85vh;
+           margin: auto; border-radius: .5rem; background: #16283e; }
+  .controls { display: flex; flex-wrap: wrap; align-items: center;
+              justify-content: center; gap: .75rem; margin-top: 1rem; }
+  button, select { font: inherit; color: inherit; background: white;
+                   border: 1px solid #879bb0; border-radius: .4rem; padding: .5rem .75rem; }
+  button:enabled, select { cursor: pointer; }
+  button:disabled { opacity: .5; }
+</style>
+</head>
+<body>
+<main>
+<video controls playsinline preload="metadata" aria-label="Daily snow cover animation">
+  <source type="video/webm" src="data:video/webm;base64,__VIDEO__">
+  Your browser cannot play the embedded WebM video.
+</video>
+<div class="controls">
+  <label for="speed">Playback speed</label>
+  <select id="speed">
+    <option value="0.25" selected>Quarter speed</option>
+    <option value="0.5">Half speed</option>
+    <option value="1">Full speed</option>
+  </select>
+  <button type="button" id="previous" disabled>Previous day</button>
+  <button type="button" id="next" disabled>Next day</button>
+</div>
+</main>
+<script>
+  const video = document.querySelector("video");
+  const speed = document.querySelector("#speed");
+  const previous = document.querySelector("#previous");
+  const next = document.querySelector("#next");
+  const framesPerSecond = __FPS__;
+
+  function setSpeed() {
+    video.playbackRate = Number(speed.value);
+  }
+
+  function enableControls() {
+    setSpeed();
+    previous.disabled = false;
+    next.disabled = false;
+  }
+
+  function stepDay(direction) {
+    video.pause();
+    const lastFrame = Math.round(video.duration * framesPerSecond) - 1;
+    const displayedFrame = Math.min(lastFrame, Math.floor(video.currentTime * framesPerSecond));
+    const target = Math.max(0, Math.min(lastFrame, displayedFrame + direction));
+    video.currentTime = (target + 0.5) / framesPerSecond;
+  }
+
+  speed.addEventListener("change", setSpeed);
+  previous.addEventListener("click", () => stepDay(-1));
+  next.addEventListener("click", () => stepDay(1));
+  if (video.readyState >= 1) {
+    enableControls();
+  } else {
+    video.addEventListener("loadedmetadata", enableControls, { once: true });
+  }
+</script>
+</body>
+</html>

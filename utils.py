@@ -6,7 +6,7 @@ Created on Mon Oct  4 20:36:30 2021
 @author: vpremier
 """
 
-from osgeo import gdal, osr
+from osgeo import gdal
 import numpy as np
 import os
 import re
@@ -17,12 +17,31 @@ import rioxarray as rxr
 from datetime import datetime
 import pickle
 import json
+from decimal import Decimal
 
 
 def load_config(config_path):
     with open(config_path, 'r') as f:
         config = json.load(f)
     return config
+
+
+def hr_scf_invalid_cutoff(config):
+    """Return the first rejected invalid-pixel count for an HR block."""
+    if "max_invalid_hr_percent" not in config and "nv_thres" in config:
+        return config["nv_thres"]
+
+    percent = config.get("max_invalid_hr_percent", 20)
+    if (
+        not isinstance(percent, (int, float))
+        or isinstance(percent, bool)
+        or not 0 <= percent <= 100
+    ):
+        raise ValueError("max_invalid_hr_percent must be a number from 0 to 100")
+    ratio = config["pixel_ratio"]
+    rows, cols = (ratio, ratio) if isinstance(ratio, int) else ratio
+    # Aggregators reject counts at or above the cutoff. The percentage is inclusive.
+    return int(Decimal(str(percent)) * rows * cols / 100) + 1
 
 
 def open_image(image_path):
@@ -156,7 +175,8 @@ def get_LR_mask(mask, pixel_ratio=20, nv_thres=40):
 
 
 def load_mask(dem_path, dem_suffix='dem', water_suffix='water', glacier_suffix='glacier', 
-              pixel_ratio=20, nv_thres=40, include_glacier=True, include_water=True):
+              pixel_ratio=20, nv_thres=40, include_glacier=True, include_water=True,
+              lr_window_hr=None):
 
     """
     Load and process DEM, water, and glacier masks into a final low-resolution mask.
@@ -168,6 +188,8 @@ def load_mask(dem_path, dem_suffix='dem', water_suffix='water', glacier_suffix='
     - nv_thres: Threshold for determining valid pixels in the low-resolution mask.
     - include_glacier: Whether to include the glacier mask in the final mask.
     - include_water: Whether to include the water mask in the final mask.
+    - lr_window_hr: Inclusive HR indices (first/last column, first/last row)
+      to aggregate into the LR mask.
 
     
     Returns:
@@ -207,7 +229,11 @@ def load_mask(dem_path, dem_suffix='dem', water_suffix='water', glacier_suffix='
     else:
         mask = mask_dem
 
-    mask_LR = get_LR_mask(mask, pixel_ratio=pixel_ratio, nv_thres=nv_thres) 
+    lr_source_mask = mask
+    if lr_window_hr is not None:
+        i0, iend, j0, jend = lr_window_hr
+        lr_source_mask = mask[j0:jend + 1, i0:iend + 1]
+    mask_LR = get_LR_mask(lr_source_mask, pixel_ratio=pixel_ratio, nv_thres=nv_thres)
 
     return mask, glacier, water, mask_LR, info
 
@@ -275,7 +301,8 @@ def scf2binary(snowMap, snow_thres):
 
 
 
-def compare_snowMaps(paths, indices, binary=False, snow_thres=None, nodata_value=205):
+def compare_snowMaps(paths, indices, binary=False, snow_thres=None, nodata_value=205,
+                     read_windows=None):
     """
     This function combines multiple snow cover maps using GDAL and NumPy.
     
@@ -289,8 +316,7 @@ def compare_snowMaps(paths, indices, binary=False, snow_thres=None, nodata_value
     
     Parameters:
     - paths (list): List of file paths (e.g., .tif files).
-    - mask (np.ndarray): A binary mask to define the region of interest. The function 
-      uses this mask to select a subset of pixels in the snow maps.
+    - indices (tuple): Default inclusive pixel bounds for reading the snow maps.
     - binary (bool, optional): Whether to binarize the snow maps. Default is False. 
       If True, the maps are converted to binary (100 for snow, 0 for no snow).
     - snow_thres (int, optional): Snow threshold, used when `binary=True`, to 
@@ -298,8 +324,7 @@ def compare_snowMaps(paths, indices, binary=False, snow_thres=None, nodata_value
       as snow). Required if `binary=True`.
     - nodata_value (int, optional): The value to replace pixels that are invalid or 
       differ between the maps. Default is 205.
-    - cut_nan (bool, optional): If True, it will cut the extent to ognore invalid 
-      pixels. Default is True.
+    - read_windows (dict, optional): Inclusive source pixel bounds keyed by path.
 
     Returns:
     - final_map (np.ndarray): The combined snow cover map as a NumPy array. This 
@@ -307,13 +332,9 @@ def compare_snowMaps(paths, indices, binary=False, snow_thres=None, nodata_value
       Values are rounded and cast to `np.int16` type.
 
     Notes:
-    - The function assumes all input maps have the same dimensions and geospatial 
-      alignment. The mask is used to subset the input maps before processing.
+    - The windows read from the input maps must share dimensions and geospatial alignment.
     """
 
-
-    # get the subset indices based on a mask
-    i0, iend, j0, jend = indices
 
     # Check if binary=True but snowT is not provided
     if binary and snow_thres is None:
@@ -321,13 +342,19 @@ def compare_snowMaps(paths, indices, binary=False, snow_thres=None, nodata_value
 
     # Read the bands into NumPy arrays
     maps = []
+    glacier_seen = None
     for path in paths:
+        i0, iend, j0, jend = indices if read_windows is None else read_windows[path]
         img, _ = open_image(path)
         snowMap = img.ReadAsArray(i0, j0, iend-i0+1, jend-j0+1)
         img = None
         
         if binary:
             snowMap = scf2binary(snowMap, snow_thres)
+
+        if binary:
+            glacier = snowMap == 215
+            glacier_seen = glacier if glacier_seen is None else glacier_seen | glacier
 
         # Replace invalid values (>100) with NaN (or the nodata value)
         snowMap = snowMap.astype(np.float32)
@@ -341,9 +368,12 @@ def compare_snowMaps(paths, indices, binary=False, snow_thres=None, nodata_value
 
 
     if binary:
+        # Preserve glacier observations when no sensor supplies a snow value.
+        glacier_only = np.isnan(avg_map) & glacier_seen
         # Keep values of 100 or 0 (meaning all bands have the same value),
         # otherwise replace with 205 (NoData)
         avg_map[np.logical_and(avg_map!=0, avg_map!=100)] = nodata_value
+        avg_map[glacier_only] = 215
         
     final_map = np.nan_to_num(avg_map, nan=nodata_value)
     final_map = np.round(final_map)
@@ -426,7 +456,7 @@ def scf(array, pixel_ratio = 20, codes = [205, 210, 254, 255], nv_thres = 40,
                                       nv_sum*100) / data_ij.size 
                 
                 
-                if scf_correct and nv_sum < nv_thres:
+                if scf_correct and nv_sum < min(nv_thres, data_ij.size):
                     # calculate snow cover fraction
                     aggregated[j, i] = np.sum(data_ij[data_ij <= 100]) / (data_ij.size - nv_sum)
             else: 
@@ -450,8 +480,8 @@ def load_ts(path):
     
     ext = os.path.basename(path).split('.')[-1]
     if ext == 'nc':
-        data = xr.open_dataset(path)
-        data = data.load()
+        with xr.open_dataset(path, decode_coords="all") as dataset:
+            data = dataset.load()
     elif ext == 'pickle':
         data = pickle.load(open(path, 'rb'))
  
@@ -525,29 +555,21 @@ def save_nc(outname, array, info, df, varname, unit, scale=1, dtype = 'int32',
         da = xr.combine_by_coords([da_0, da])
         os.remove(outname)
         
-    #get EPSG
-    srs = osr.SpatialReference()
-    srs.ImportFromWkt(info['projection'])
-    
-    # da = da.assign_coords({"crs": info['projection']})
+    da.rio.set_spatial_dims(x_dim="x", y_dim="y", inplace=True)
+    da.rio.write_crs(info["projection"], inplace=True)
+    da.rio.write_transform(Affine.from_gdal(*info["geotransform"]), inplace=True)
+    da.rio.write_coordinate_system(inplace=True)
 
-
-
-    da.rio.write_crs("epsg:" + srs.GetAttrValue('AUTHORITY',1), 
-                     inplace=True).rio.set_spatial_dims(
-                         x_dim="x",
-                         y_dim="y",inplace=True).rio.write_coordinate_system(inplace=True)
-                         
-    da.rio.write_coordinate_system("epsg:" + srs.GetAttrValue('AUTHORITY',1))
-    
-    encode = {varname: {'zlib': True, 'complevel':complevel,
-                        'dtype': dtype}}
+    spatial_encoding = {
+        "zlib": True,
+        "complevel": complevel,
+        "grid_mapping": da.rio.grid_mapping,
+    }
+    encode = {varname: {**spatial_encoding, "dtype": dtype}}
     if isinstance(da, xr.Dataset):
         for auxiliary_name in da.data_vars:
             if auxiliary_name != varname:
-                encode[auxiliary_name] = {
-                    'zlib': True, 'complevel': complevel, 'dtype': 'uint8'
-                }
+                encode[auxiliary_name] = {**spatial_encoding, "dtype": "uint8"}
     
     da.to_netcdf(outname, encoding=encode)
     
